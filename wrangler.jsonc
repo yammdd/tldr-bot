@@ -28,8 +28,7 @@
     {
       "binding": "DB",
       "database_name": "tldr-bot-db",
-      // Replace with the UUID returned by: npx wrangler d1 create tldr-bot-db
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "31cc18d4-febe-433b-a72b-08400e45135e",
       "migrations_dir": "migrations"
     }
   ],
