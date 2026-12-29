@@ -1,4 +1,9 @@
 import type { TranscriptTurn } from "../llm/token-budget";
+import {
+  extractGifSlug,
+  isAllowedDiscordMediaUrl,
+  type MediaCandidate,
+} from "./media";
 import type { DiscordMessage, DiscordUser } from "./types";
 
 export interface ParticipantStat {
@@ -23,6 +28,7 @@ export interface PreprocessedConversation {
   readonly participants: readonly ParticipantStat[];
   readonly participantsSummary: string;
   readonly requesterMentions: readonly MentionHit[];
+  readonly mediaCandidates: readonly MediaCandidate[];
   readonly rawMessageCount: number;
   readonly keptMessageCount: number;
   readonly timeRangeLabel: string;
@@ -112,28 +118,120 @@ function buildUniqueSpeakerMap(
   return resolved;
 }
 
-function formatAttachmentsAndEmbeds(msg: DiscordMessage): string {
+const GIF_HOST_URL_RE =
+  /https?:\/\/(?:www\.)?(?:tenor\.com\/view\/|giphy\.com\/gifs\/|media\.giphy\.com\/media\/)\S+/gi;
+const BARE_URL_ONLY_RE = /^\s*https?:\/\/\S+\s*$/i;
+
+function isStaticImageAttachment(filename: string, contentType: string): boolean {
+  if (
+    contentType === "image/png" ||
+    contentType === "image/jpeg" ||
+    contentType === "image/webp"
+  ) {
+    return true;
+  }
+  return /\.(png|jpg|jpeg|webp)$/i.test(filename);
+}
+
+function isGifAttachment(filename: string, contentType: string): boolean {
+  return contentType === "image/gif" || /\.gif$/i.test(filename);
+}
+
+function isVideoAttachment(filename: string, contentType: string): boolean {
+  return (
+    contentType.startsWith("video/") || /\.(mp4|mov|webm)$/i.test(filename)
+  );
+}
+
+function extractMessageMediaCandidates(
+  msg: DiscordMessage
+): Array<Pick<MediaCandidate, "kind" | "label" | "proxyUrl">> {
+  const out: Array<Pick<MediaCandidate, "kind" | "label" | "proxyUrl">> = [];
+
+  for (const att of msg.attachments ?? []) {
+    const filename = att.filename || "file";
+    const ctype = (att.content_type ?? "").toLowerCase();
+    if (isVideoAttachment(filename, ctype)) continue;
+
+    const candidateUrl = att.proxy_url || att.url || "";
+    if (!isAllowedDiscordMediaUrl(candidateUrl)) continue;
+
+    if (isStaticImageAttachment(filename, ctype)) {
+      out.push({ kind: "image", label: filename.slice(0, 48), proxyUrl: candidateUrl });
+    } else if (isGifAttachment(filename, ctype)) {
+      out.push({ kind: "gif", label: filename.slice(0, 48), proxyUrl: candidateUrl });
+    }
+  }
+
+  for (const embed of (msg.embeds ?? []).slice(0, 2)) {
+    const embedType = (embed.type ?? "").toLowerCase();
+    if (embedType === "video") continue;
+
+    if (embedType === "gifv") {
+      const thumbUrl = embed.thumbnail?.proxy_url || "";
+      if (isAllowedDiscordMediaUrl(thumbUrl)) {
+        const slug = embed.url ? extractGifSlug(embed.url) : null;
+        out.push({
+          kind: "gif",
+          label: slug ?? "gif",
+          proxyUrl: thumbUrl,
+        });
+      }
+      continue;
+    }
+
+    if (embedType === "image") {
+      const imgUrl = embed.image?.proxy_url || embed.thumbnail?.proxy_url || "";
+      if (isAllowedDiscordMediaUrl(imgUrl)) {
+        out.push({
+          kind: "image",
+          label: (embed.title ?? "image").slice(0, 48),
+          proxyUrl: imgUrl,
+        });
+      }
+    }
+  }
+
+  return out;
+}
+
+function formatAttachmentsAndEmbeds(
+  msg: DiscordMessage,
+  seenGifSlugs: Set<string>
+): string {
   const tags: string[] = [];
   for (const att of msg.attachments ?? []) {
     const filename = att.filename || "file";
     const ctype = (att.content_type ?? "").toLowerCase();
-    const lowName = filename.toLowerCase();
-    if (
-      ctype.startsWith("image/") ||
-      /\.(png|jpg|jpeg|gif|webp)$/.test(lowName)
-    ) {
+    if (isGifAttachment(filename, ctype)) {
+      tags.push(`[gif: ${filename}]`);
+    } else if (isStaticImageAttachment(filename, ctype)) {
       tags.push(`[img: ${filename}]`);
-    } else if (
-      ctype.startsWith("video/") ||
-      /\.(mp4|mov|webm)$/.test(lowName)
-    ) {
+    } else if (isVideoAttachment(filename, ctype)) {
       tags.push(`[video: ${filename}]`);
     } else {
       tags.push(`[file: ${filename}]`);
     }
   }
 
+  for (const sticker of msg.sticker_items ?? []) {
+    const stickerName = (sticker.name ?? "").trim();
+    if (stickerName) {
+      tags.push(`[sticker: ${stickerName.slice(0, 48)}]`);
+    }
+  }
+
   for (const embed of (msg.embeds ?? []).slice(0, 2)) {
+    const embedType = (embed.type ?? "").toLowerCase();
+    if (embedType === "gifv" && embed.url) {
+      const slug = extractGifSlug(embed.url);
+      if (slug && !seenGifSlugs.has(slug.toLowerCase())) {
+        seenGifSlugs.add(slug.toLowerCase());
+        tags.push(`[gif: ${slug}]`);
+      }
+      continue;
+    }
+
     const title = (embed.title ?? "").trim();
     const desc = (embed.description ?? "").trim();
     if (title) {
@@ -155,6 +253,25 @@ function cleanMessageText(
   maxChars: number
 ): string {
   let content = msg.content ?? "";
+  const seenGifSlugs = new Set<string>();
+
+  const gifMatches = [...content.matchAll(GIF_HOST_URL_RE)];
+  if (gifMatches.length > 0) {
+    const isBareGifUrl = BARE_URL_ONLY_RE.test(content);
+    const extractedTags: string[] = [];
+    for (const match of gifMatches) {
+      const slug = extractGifSlug(match[0]);
+      if (slug && !seenGifSlugs.has(slug.toLowerCase())) {
+        seenGifSlugs.add(slug.toLowerCase());
+        extractedTags.push(`[gif: ${slug}]`);
+      }
+    }
+    if (isBareGifUrl && extractedTags.length > 0) {
+      content = extractedTags.join(" ");
+    } else if (extractedTags.length > 0) {
+      content = `${content} ${extractedTags.join(" ")}`;
+    }
+  }
 
   content = content.replace(USER_MENTION_RE, (_m, uid: string) => {
     const name = speakerMap.get(uid);
@@ -173,7 +290,7 @@ function cleanMessageText(
   content = content.replace(NEWLINES_RE, "\n");
   content = content.replace(WHITESPACE_RE, " ").trim();
 
-  const extra = formatAttachmentsAndEmbeds(msg);
+  const extra = formatAttachmentsAndEmbeds(msg, seenGifSlugs);
   let combined = extra ? `${content} ${extra}`.trim() : content;
 
   if (combined.length > maxChars) {
@@ -277,6 +394,7 @@ interface CleanedItem {
   jumpUrl: string;
   replyToMsgId: string;
   referencedMessage: DiscordMessage | null;
+  media: Array<Pick<MediaCandidate, "kind" | "label" | "proxyUrl">>;
 }
 
 interface ActiveTurn {
@@ -302,6 +420,7 @@ export function preprocessMessages(
       participants: [],
       participantsSummary: "",
       requesterMentions: [],
+      mediaCandidates: [],
       rawMessageCount: 0,
       keptMessageCount: 0,
       timeRangeLabel: "",
@@ -356,11 +475,13 @@ export function preprocessMessages(
       ),
       replyToMsgId: msg.message_reference?.message_id ?? "",
       referencedMessage: msg.referenced_message ?? null,
+      media: extractMessageMediaCandidates(msg),
     });
   }
 
   const turns: TranscriptTurn[] = [];
   const refToJumpUrl: Record<number, string> = {};
+  const mediaCandidates: MediaCandidate[] = [];
   const msgIdToMeta = new Map<
     string,
     { refId: number; authorName: string; snippet: string }
@@ -436,6 +557,15 @@ export function preprocessMessages(
         authorName: item.authorName,
         snippet: item.text.slice(0, 45),
       });
+      for (const m of item.media) {
+        mediaCandidates.push({
+          refId: active.refId,
+          authorName: item.authorName,
+          kind: m.kind,
+          label: m.label,
+          proxyUrl: m.proxyUrl,
+        });
+      }
     } else {
       flushActive();
       const refId = nextRefId;
@@ -447,6 +577,15 @@ export function preprocessMessages(
         authorName: item.authorName,
         snippet: item.text.slice(0, 45),
       });
+      for (const m of item.media) {
+        mediaCandidates.push({
+          refId,
+          authorName: item.authorName,
+          kind: m.kind,
+          label: m.label,
+          proxyUrl: m.proxyUrl,
+        });
+      }
       active = {
         refId,
         authorId: item.authorId,
@@ -501,6 +640,7 @@ export function preprocessMessages(
     participants,
     participantsSummary,
     requesterMentions,
+    mediaCandidates,
     rawMessageCount: messages.length,
     keptMessageCount: cleanedItems.length,
     timeRangeLabel,

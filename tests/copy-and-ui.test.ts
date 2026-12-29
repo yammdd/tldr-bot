@@ -32,6 +32,7 @@ describe("buildSummaryEmbeds privacy and pagination", () => {
         jumpUrl: "https://discord.com/channels/1/2/3",
       },
     ],
+    mediaCandidates: [],
     rawMessageCount: 1,
     keptMessageCount: 1,
     timeRangeLabel: "10:00 - 10:05 UTC",

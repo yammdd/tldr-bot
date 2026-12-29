@@ -5,7 +5,11 @@ import {
   validateEndpointUrl,
 } from "../security/ssrf";
 import type { GuildLLMConfig } from "../security/vault";
-import type { ChatMessage } from "./prompts";
+import {
+  hasMultimodalContent,
+  stripMultimodalToText,
+  type ChatMessage,
+} from "./prompts";
 
 export class LLMError extends Error {
   readonly code: string;
@@ -200,8 +204,8 @@ function mapHttpError(
   if (status === 404) {
     return new LLMError("err_not_found", detail, { statusCode: 404, model });
   }
-  if (status === 400) {
-    return new LLMError("err_bad_request", detail, { statusCode: 400, model });
+  if (status === 400 || status === 422) {
+    return new LLMError("err_bad_request", detail, { statusCode: status, model });
   }
   if (status >= 500) {
     return new LLMError("err_server", detail, { statusCode: status, model });
@@ -346,7 +350,7 @@ export class UnifiedLLMClient {
     const body = { ...initialBody };
     const model = String(body.model ?? "");
 
-    for (let i = 0; i < 3; i += 1) {
+    for (let i = 0; i < 4; i += 1) {
       try {
         const res = await this.postChatRaw(
           baseUrl,
@@ -367,6 +371,13 @@ export class UnifiedLLMClient {
         const errText = err.detail.toLowerCase();
         let changed = false;
 
+        if (
+          Array.isArray(body.messages) &&
+          hasMultimodalContent(body.messages as ChatMessage[])
+        ) {
+          body.messages = stripMultimodalToText(body.messages as ChatMessage[]);
+          changed = true;
+        }
         if (
           "response_format" in body &&
           (errText.includes("response_format") ||
@@ -620,14 +631,17 @@ export class UnifiedLLMClient {
     let promptTokens = Number(response.usage?.prompt_tokens ?? 0) || 0;
     let completionTokens = Number(response.usage?.completion_tokens ?? 0) || 0;
 
-    // Recovery 1: retry without response_format only if it was actually sent on the first attempt.
-    if (!content.trim() && firstAttempt.sentJsonFormat) {
+    // Recovery 1: retry without response_format (and plain text) if empty HTTP 200 returned.
+    const textOnlyMessages = hasMultimodalContent(messages)
+      ? stripMultimodalToText(messages)
+      : messages;
+    if (!content.trim() && (firstAttempt.sentJsonFormat || hasMultimodalContent(messages))) {
       const retryAttempt = await this.callWithParamFallback(
         normalizedBaseUrl,
         creds.apiKey,
         {
           model: creds.model,
-          messages,
+          messages: textOnlyMessages,
           max_tokens: Math.max(maxTokens, 4096),
         },
         this.requestTimeoutMs,
@@ -646,7 +660,7 @@ export class UnifiedLLMClient {
         normalizedBaseUrl,
         creds.apiKey,
         creds.model,
-        messages,
+        textOnlyMessages,
         Math.max(maxTokens, 4096)
       );
       if (streamed.content.trim()) {

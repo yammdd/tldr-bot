@@ -31,14 +31,33 @@ export interface DiscordChannel {
 export interface DiscordAttachment {
   filename: string;
   content_type?: string | null;
+  url?: string;
+  proxy_url?: string;
+  width?: number | null;
+  height?: number | null;
+  size?: number;
+}
+
+export interface DiscordEmbedMedia {
+  url?: string;
+  proxy_url?: string;
 }
 
 export interface DiscordEmbed {
+  type?: string;
+  url?: string;
   title?: string;
   description?: string;
   color?: number;
+  image?: DiscordEmbedMedia;
+  thumbnail?: DiscordEmbedMedia;
   fields?: DiscordEmbedField[];
   footer?: { text: string };
+}
+
+export interface DiscordStickerItem {
+  id: string;
+  name: string;
 }
 
 export interface DiscordEmbedField {
@@ -62,6 +81,7 @@ export interface DiscordMessage {
   mention_roles?: string[];
   attachments?: DiscordAttachment[];
   embeds?: DiscordEmbed[];
+  sticker_items?: DiscordStickerItem[];
   message_reference?: DiscordMessageReference;
   referenced_message?: DiscordMessage | null;
 }

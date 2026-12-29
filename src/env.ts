@@ -44,6 +44,7 @@ export interface Env {
   MAX_CONCURRENT_PER_GUILD?: string;
   LLM_REQUEST_TIMEOUT_SECONDS?: string;
   SMOKE_TEST_TIMEOUT_SECONDS?: string;
+  MAX_VISION_IMAGES?: string;
   ALLOW_LOCAL_ENDPOINTS?: string;
 }
 
@@ -63,6 +64,7 @@ export interface Settings {
   maxConcurrentPerGuild: number;
   llmRequestTimeoutSeconds: number;
   smokeTestTimeoutSeconds: number;
+  maxVisionImages: number;
   allowLocalEndpoints: boolean;
 }
 
@@ -168,6 +170,7 @@ export function loadSettings(env: Env): Settings {
       5,
       45
     ),
+    maxVisionImages: parseIntClamped(env.MAX_VISION_IMAGES, 10, 0, 12),
     allowLocalEndpoints: parseBool(env.ALLOW_LOCAL_ENDPOINTS, false),
   };
 }

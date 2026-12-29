@@ -25,6 +25,11 @@ import { D1KeyVault, type EncryptedBlob } from "../security/vault";
 import { D1Store, makeSummaryCacheKey } from "../storage/d1-store";
 import { fetchChannelMessages } from "../discord/fetcher";
 import {
+  fetchVisionImages,
+  selectMediaCandidates,
+  type MediaCandidate,
+} from "../discord/media";
+import {
   preprocessMessages,
   type MentionHit,
   type ParticipantStat,
@@ -151,6 +156,7 @@ async function deliverSummary(params: {
       participants: params.convShape.participants,
       participantsSummary: params.convShape.participantsSummary,
       requesterMentions: params.convShape.requesterMentions,
+      mediaCandidates: [],
       rawMessageCount: params.convShape.rawMessageCount,
       keptMessageCount: params.convShape.keptMessageCount,
       timeRangeLabel: params.convShape.timeRangeLabel,
@@ -355,6 +361,11 @@ export class SummarizeWorkflow extends WorkflowEntrypoint<
               })
             );
 
+            const visionImages = await fetchVisionImages(
+              conv.mediaCandidates,
+              settings.maxVisionImages
+            );
+
             const messages = buildSinglePassMessages({
               channelName: wf.channelName,
               timeRange: conv.timeRangeLabel,
@@ -362,6 +373,7 @@ export class SummarizeWorkflow extends WorkflowEntrypoint<
               transcriptText: renderChunkText(plan.chunks[0]!),
               languageCode: langCode,
               focusQuery: wf.focusQuery,
+              visionImages,
             });
 
             let resp;
@@ -430,9 +442,19 @@ export class SummarizeWorkflow extends WorkflowEntrypoint<
           );
 
           let encryptedChunks: EncryptedBlob[] = [];
+          const perChunkMediaCap = Math.min(4, settings.maxVisionImages);
           for (const chunk of plan.chunks) {
+            const chunkRefIds = new Set(chunk.turns.map((turn) => turn.refId));
+            const chunkMedia = selectMediaCandidates(
+              conv.mediaCandidates.filter((m) => chunkRefIds.has(m.refId)),
+              perChunkMediaCap
+            );
+            const serialized = JSON.stringify({
+              chunkText: renderChunkText(chunk),
+              media: chunkMedia,
+            });
             encryptedChunks.push(
-              await vault.encryptEphemeral(renderChunkText(chunk), wf.jobId)
+              await vault.encryptEphemeral(serialized, wf.jobId)
             );
           }
 
@@ -500,7 +522,27 @@ export class SummarizeWorkflow extends WorkflowEntrypoint<
                 if (!creds) {
                   throw new NonRetryableError(t("not_configured"));
                 }
-                const chunkText = await vault.decryptEphemeral(blob, wf.jobId);
+                const decrypted = await vault.decryptEphemeral(blob, wf.jobId);
+                let chunkText = decrypted;
+                let chunkMedia: MediaCandidate[] = [];
+                try {
+                  const parsedPayload = JSON.parse(decrypted) as {
+                    chunkText?: string;
+                    media?: MediaCandidate[];
+                  };
+                  if (typeof parsedPayload.chunkText === "string") {
+                    chunkText = parsedPayload.chunkText;
+                    chunkMedia = Array.isArray(parsedPayload.media)
+                      ? parsedPayload.media
+                      : [];
+                  }
+                } catch {
+                  // Plain text fallback.
+                }
+                const visionImages = await fetchVisionImages(
+                  chunkMedia,
+                  Math.min(4, settings.maxVisionImages)
+                );
                 const mapMsgs = buildMapChunkMessages({
                   chunkIndex: idx,
                   totalChunks,
@@ -509,6 +551,7 @@ export class SummarizeWorkflow extends WorkflowEntrypoint<
                   chunkText,
                   languageCode: prepared.langCode,
                   focusQuery: wf.focusQuery,
+                  visionImages,
                 });
                 let resp;
                 try {
