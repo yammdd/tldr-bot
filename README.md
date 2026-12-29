@@ -18,8 +18,8 @@
   <a href="https://github.com/yammdd/tldr-bot/actions/workflows/ci.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/yammdd/tldr-bot/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" />
   </a>
-  <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
-  <img src="https://img.shields.io/badge/discord.py-AutoSharded-5865F2?style=flat-square&logo=discord&logoColor=white" alt="discord.py AutoSharded" />
+  <img src="https://img.shields.io/badge/TypeScript-Strict-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript Strict" />
+  <img src="https://img.shields.io/badge/Cloudflare_Workers-D1_%2B_Workflows-F38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare Workers + D1 + Workflows" />
   <img src="https://img.shields.io/badge/Security-Write--Only_AES--256--GCM-3D7A5A?style=flat-square" alt="Write-Only AES-256-GCM" />
   <img src="https://img.shields.io/badge/LLM-OpenAI--Compatible_BYOK-C86D44?style=flat-square" alt="OpenAI-Compatible BYOK" />
 </p>
@@ -53,17 +53,17 @@
   <tr>
     <td width="50%" valign="top">
       <strong>Speaker-Attributed Pipeline</strong><br />
-      Untangles reply chains (<code>-&gt;(Name #id)</code>), resolves <code>@mentions</code>, <code>#channels</code>, and colliding display names, coalesces rapid turns, and routes automatically between Single-Pass (up to 28K tokens) and Parallel Map-Reduce (up to 1,500 messages / 100K input tokens).
+      Untangles reply chains (<code>-&gt;(Name #id)</code>), resolves <code>@mentions</code>, <code>#channels</code>, and colliding display names, coalesces rapid turns, and routes automatically between Single-Pass (up to 28K tokens) and durable Parallel Map-Reduce via Cloudflare Workflows (up to 1,500 messages / 100K input tokens).
     </td>
     <td width="50%" valign="top">
       <strong>Write-Only BYOK Security</strong><br />
-      Per-server API keys are submitted privately, verified with a live smoke test, and stored in SQLite WAL using AES-256-GCM with guild-bound AAD (or RAM-only via <code>KEY_STORAGE_MODE=memory</code>). Keys and custom endpoints are never exposed in public commands or logs, and chat messages are never written to disk.
+      Per-server API keys are submitted privately, verified with a live smoke test, and encrypted in Cloudflare D1 using AES-256-GCM (HKDF-SHA256 KEK) with guild-bound AAD. Transient Map-Reduce chunks are encrypted with run-bound AAD, keys and custom endpoints are never exposed publicly, and raw chat logs are never stored in D1.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>Any OpenAI-Compatible Provider</strong><br />
-      Built-in presets for Google Gemini, DeepSeek, OpenAI, Anthropic Claude, OpenRouter, Groq, and any HTTPS Custom Endpoint with SSRF protection. Discover and switch models via <code>/model</code> without re-entering your API key.
+      <strong>Zero-VPS Serverless Architecture</strong><br />
+      Runs natively on Cloudflare Workers Free Tier with zero runtime dependencies using Discord HTTP Interactions, Ed25519 Web Crypto verification, D1 persistence, and durable Workflows. No persistent gateway, container, or monthly VPS bill required.
     </td>
     <td width="50%" valign="top">
       <strong>Quiet, Readable Output</strong><br />
@@ -93,81 +93,84 @@
 
 ```mermaid
 flowchart LR
-  A["Discord History<br/>(5 to 1,500 msgs)"] --> B["Preprocess & Coalesce<br/>(replies, names, 30m breaks)"]
-  B --> C{"Token Budget<br/>(tiktoken)"}
-  C -->|"<= 28K tokens"| D["Single-Pass JSON<br/>Summarization"]
-  C -->|"> 28K, <= 100K"| E["Parallel Session-Aware<br/>Map-Reduce"]
-  D --> F["Post-Validate<br/>(ref_ids, anti-ping)"]
-  E --> F
-  F --> G["Editorial Discord Embed<br/>+ Verified Jump Links"]
+  A["Discord HTTP Interaction<br/>(Ed25519 Verified)"] --> B["Cloudflare Worker<br/>(Defer < 3s + D1 Auth)"]
+  B --> C["Cloudflare Workflow<br/>(Fetch up to 1,500 msgs)"]
+  C --> D{"Token Budget<br/>(O(n) Estimator)"}
+  D -->|"<= 28K tokens"| E["Single-Pass Step<br/>(Zero chat state persisted)"]
+  D -->|"> 28K, <= 100K"| F["AES-GCM Encrypted Chunks<br/>+ Parallel Map-Reduce"]
+  E --> G["Post-Validate & D1 Session<br/>(ref_ids, anti-ping)"]
+  F --> G
+  G --> H["Webhook PATCH Embed<br/>+ Verified Jump Links"]
 ```
 
 ---
 
 ## Self-Hosting
 
-Prefer to host your own instance? Expand one of the deployment guides below.
+Prefer to run your own serverless instance on Cloudflare Workers (Free Tier compatible)? Expand a guide below.
 
 <details>
-<summary><strong>Deploy on Railway (Recommended)</strong></summary>
+<summary><strong>Deploy on Cloudflare Workers + D1 + Workflows (Recommended)</strong></summary>
 
-This repository includes `railway.toml` and an automatic volume-permission entrypoint in `Dockerfile`.
+1. Install dependencies and authenticate Wrangler:
 
-1. Sign in at [Railway](https://railway.com) and select **New Project > Deploy from GitHub Repo** (`yammdd/tldr-bot`).
-2. Attach a persistent volume: open the service **Volumes > Add Volume** and set **Mount Path** to `/app/data`.
-3. Open **Variables** and add:
-   - `DISCORD_TOKEN`: your bot token from the Discord Developer Portal
-   - `VAULT_MASTER_KEY`: a 32+ character random secret (keep fixed across redeploys)
-   - `DB_FILE_PATH`: `/app/data/tldr_bot.db`
-   - `HEALTH_PORT`: `8080`
-4. Railway builds the Docker image automatically, verifies `/healthz`, and redeploys on every merge to `main`.
+```bash
+npm install
+npx wrangler login
+```
+
+2. Create the D1 database and copy its `database_id` into `wrangler.jsonc`:
+
+```bash
+npx wrangler d1 create tldr-bot-db
+npm run db:migrate:remote
+```
+
+3. Generate a 32+ character `VAULT_MASTER_KEY` and upload all 4 Worker secrets (keep `VAULT_MASTER_KEY` fixed across deploys):
+
+```bash
+node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
+npx wrangler secret put DISCORD_PUBLIC_KEY
+npx wrangler secret put DISCORD_BOT_TOKEN
+npx wrangler secret put DISCORD_APPLICATION_ID
+npx wrangler secret put VAULT_MASTER_KEY
+```
+
+4. Deploy the Worker and Workflow:
+
+```bash
+npm run deploy
+```
+
+5. Register slash commands and context menu globally (or pass `--guild <id>` for instant dev guild sync):
+
+```bash
+# With DISCORD_BOT_TOKEN and DISCORD_APPLICATION_ID set in .dev.vars or environment
+npm run register-commands
+```
+
+6. In the [Discord Developer Portal](https://discord.com/developers/applications):
+   - Open **General Information** and set **Interactions Endpoint URL** to `https://<your-worker-url>/interactions` (Discord validates `PING`/`PONG` and Ed25519 automatically).
+   - Open **Bot** and enable **Public Bot** plus **Message Content Intent**.
+   - Under **OAuth2 > URL Generator**, select `bot` and `applications.commands` with permissions `View Channels`, `Read Message History`.
 
 </details>
 
 <details>
-<summary><strong>Deploy with Docker Compose</strong></summary>
+<summary><strong>Local Development &amp; Verification</strong></summary>
 
 ```bash
-cp .env.example .env
-# Fill DISCORD_TOKEN and VAULT_MASTER_KEY in .env
-docker compose up -d --build
+cp .dev.vars.example .dev.vars
+# Fill DISCORD_PUBLIC_KEY, DISCORD_BOT_TOKEN, DISCORD_APPLICATION_ID, VAULT_MASTER_KEY
+
+npm run db:migrate:local
+npm run typecheck
+npm test
+npm run build:dry
+npm run dev
 ```
 
-Verify container readiness:
-
-```bash
-curl http://127.0.0.1:8080/healthz
-```
-
-Production notes:
-- Mount a persistent volume at `/app/data` and keep `VAULT_MASTER_KEY` fixed across redeploys (changing it invalidates decryption of existing rows).
-- Set `HEALTH_PORT=8080` so your hosting platform or reverse proxy can probe `/healthz`.
-
-</details>
-
-<details>
-<summary><strong>Local Setup &amp; Discord Developer Portal</strong></summary>
-
-1. Create an application at [Discord Developer Portal](https://discord.com/developers/applications) and open the **Bot** tab.
-2. Upload the avatar from `assets/bot-avatar.png` (vector source in `assets/bot-avatar.svg`).
-3. Enable **Public Bot** (for multi-server invites) and **Privileged Gateway Intents > `MESSAGE CONTENT INTENT`** *(required to read channel history)*.
-4. Under **OAuth2 > URL Generator**, select scopes `bot`, `applications.commands` and permissions `View Channels`, `Send Messages`, `Read Message History`, `Embed Links`.
-5. Install dependencies and run locally:
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\pip.exe install -r requirements.txt
-Copy-Item .env.example .env
-python -c "import secrets; print(secrets.token_urlsafe(32))"
-# Paste DISCORD_TOKEN and VAULT_MASTER_KEY into .env
-.\.venv\Scripts\python.exe run.py
-```
-
-Run the offline test suite:
-
-```powershell
-.\.venv\Scripts\pytest.exe -v
-```
+Note on presence: HTTP-only Discord bots do not hold a WebSocket Gateway session, so they appear offline in the member list while responding to all slash commands, context menus, buttons, and modals 24/7.
 
 </details>
 
@@ -177,7 +180,7 @@ Run the offline test suite:
 
 Before opening a pull request, read:
 - [CONTRIBUTING.md](CONTRIBUTING.md): branching, Conventional Commits, PR workflow, and repository map
-- [CODING_STANDARDS.md](CODING_STANDARDS.md): clean code, async Discord rules, UI discipline, and security invariants
+- [CODING_STANDARDS.md](CODING_STANDARDS.md): clean code, Cloudflare Workers rules, UI discipline, and security invariants
 - [SECURITY.md](SECURITY.md): security model and vulnerability reporting
 
 ---

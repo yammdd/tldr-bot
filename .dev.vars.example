@@ -1,0 +1,13 @@
+# Copy to .dev.vars for local Wrangler development and command registration.
+# Never commit .dev.vars or real secrets.
+
+DISCORD_PUBLIC_KEY=your_discord_application_public_key_hex
+DISCORD_BOT_TOKEN=your_discord_bot_token
+DISCORD_APPLICATION_ID=your_discord_application_id
+
+# Generate with: node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
+# Keep this value fixed across deploys; changing it makes stored API keys unreadable.
+VAULT_MASTER_KEY=replace_with_32_plus_char_random_secret
+
+# Optional: register commands to one test guild for instant sync during development
+# DEV_GUILD_ID=123456789012345678

@@ -1,22 +1,24 @@
-# Python
+# Node & Cloudflare Workers
+node_modules/
+.wrangler/
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+npm-debug.log*
+dist/
+build/
+coverage/
+
+# Python (legacy/local tooling)
 __pycache__/
 *.py[cod]
 *$py.class
-*.egg
-*.egg-info/
 .venv/
 venv/
-ENV/
-dist/
-build/
-
-# Testing & linters
 .pytest_cache/
 .pytest_tmp/
 .mypy_cache/
 .ruff_cache/
-.coverage
-htmlcov/
 
 # Secrets, local databases & runtime data
 .env

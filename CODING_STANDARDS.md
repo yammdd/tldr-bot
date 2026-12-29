@@ -6,38 +6,32 @@ These standards keep `tldr-bot` fast, predictable, secure, and easy for multiple
 
 ## 1. Core Principles
 
-- **Simplicity over features:** Every new command, button, option, or config flag adds long-term maintenance cost. Prefer refining existing behavior over adding knobs.
-- **Strict module boundaries:** Keep business logic out of Discord cogs so it stays unit-testable offline.
-  - `security/` must not import `discord` (except lightweight type hints or `permissions.py` duck-typed guild/member attributes).
-  - `llm/` must not import `discord`.
-  - `storage/` only owns SQLite connection setup and table DDL.
-  - `discord_ext/cogs/` should orchestrate validation, service calls, and responses; heavy logic belongs in `preprocessor.py`, `summarizer.py`, `ui_summary.py`, or `ui_config.py`.
+- **Zero runtime dependencies:** Do not add packages to `dependencies` in `package.json`. Use standard Web APIs (`fetch`, `crypto.subtle`, `URL`, `TextEncoder`) and Cloudflare Workers built-ins.
+- **Strict module boundaries:** Keep business logic decoupled so every module stays unit-testable offline.
+  - `security/` must not import `discord/` or `llm/`.
+  - `llm/` must not import `discord/`.
+  - `storage/` only owns parameterized D1 queries for non-secret records and bounded ephemeral state.
+  - `discord/handlers.ts` orchestrates validation, permission checks, and dispatch; heavy logic lives in `preprocessor.ts`, `summarizer.ts`, `ui-summary.ts`, or `workflows/summarize.ts`.
 - **Delete dead code:** Do not leave commented-out blocks, unused imports, unused parameters, or backward-compatibility shims for internal functions.
 
 ---
 
-## 2. Python Style & Typing
+## 2. TypeScript & Workers Rules
 
-- Target **Python 3.11+** compatibility (CI tests both 3.11 and 3.13).
-- Start every module with `from __future__ import annotations`.
-- Type-annotate all function signatures, method signatures, and non-trivial attributes using modern built-in generics (`list[str]`, `dict[str, Any]`, `str | None`).
-- Use `@dataclass(frozen=True)` for immutable value objects and config records (see `GuildLLMConfig`, `LanguageSpec`, `SummaryResult`).
-- Keep functions focused and shallow: prefer early returns over deeply nested `if/else` trees.
-- Never swallow exceptions silently with bare `except:` or `except Exception: pass` unless handling benign Discord UI race conditions (such as `discord.HTTPException` on progress edits), and always document why when ignoring an error.
-- Keep logging structured and concise; use `logger = logging.getLogger(__name__)` with `%s` formatting (not f-strings inside `logger.*` calls).
+- Enable and satisfy `strict: true` and `noUncheckedIndexedAccess: true` in `tsconfig.json`.
+- Always represent Discord snowflake IDs as `string` (never JS `number`). Use `BigInt` when comparing snowflakes or permission bitfields.
+- Never use PBKDF2 in Workers (hard 100k cap and Free Tier 10ms CPU limit). Use **HKDF-SHA256** + **AES-256-GCM**.
+- Never defer (`type: 5`) before opening a Discord Modal (`type: 9`). Rely on `guild_role_cache` (60s TTL) so modal triggers respond quickly.
+- Always pass `allowed_mentions: { parse: [] }` on public bot messages and neutralize `@everyone` / `@here` in model output.
+- Respect Discord limits: embed titles (256 chars), field values (1024 chars), embed totals (under 6000 chars), modal titles (45 chars), and select options (25 per menu). Never truncate inside a markdown `[label](url)` link.
 
 ---
 
-## 3. Async & Discord.py Rules
+## 3. Visibility Defaults & Permission Checks
 
-- **Never block the event loop:** Do not run synchronous network I/O, `time.sleep`, or heavy blocking operations inside `async def` handlers.
-- **Defer early:** Any command that fetches Discord history or calls an LLM must call `await interaction.response.defer(...)` within Discord's 3-second window.
-- **Prevent accidental pings:** Always pass `allowed_mentions=discord.AllowedMentions.none()` on public bot messages and sanitize `@everyone` / `@here` in model output.
-- **Visibility defaults:**
-  - Public by default: `/tldr`, `TL;DR from here`, `/help`, `/status`, `/language` (with optional `private:True` on `/tldr`).
-  - Always ephemeral (`ephemeral=True`): `/config`, `/model`, `/reset_config`, permission errors, validation errors, and any response that references credentials or custom endpoint details.
-- **Permission checks:** Every admin command or interactive component callback (select menus, modals, buttons that mutate config) must re-check `check_role_above_bot(interaction.user, interaction.guild)` at execution time, not just when rendering the panel.
-- **Respect Discord limits:** Truncate embed titles (256 chars), field values (1024 chars), embed totals (under 6000 chars), modal titles (45 chars), and select options (25 per menu). Never truncate inside a markdown `[label](url)` link; truncate body text before appending links.
+- Public by default: `/tldr`, `TL;DR from here`, `/help`, `/status`, `/language` (with optional `private:True` on `/tldr`).
+- Always ephemeral (`flags: 64`): `/config`, `/model`, `/reset_config`, permission errors, validation errors, and any response referencing credentials or custom endpoint details.
+- Every admin command, component, and modal submit handler must re-check `requireRoleAboveBot(...)` at execution time.
 
 ---
 
@@ -45,14 +39,15 @@ These standards keep `tldr-bot` fast, predictable, secure, and easy for multiple
 
 Any PR that weakens these invariants will be rejected:
 
-1. **Write-only API keys:** Never add a command, button, log line, or error message that displays or exports a stored API key.
-2. **No endpoint leaks in public views:** `/status` must never display the custom endpoint URL or host.
-3. **Mandatory live smoke test before saving:** `/config` and `/model` must verify credentials against the target endpoint before overwriting saved state. Failed checks must preserve the existing working config.
-4. **SSRF protection on every endpoint:** All user-supplied base URLs must pass through `security/ssrf.py` (`https://` enforcement and DNS resolution check blocking loopback, private, and link-local IPs).
-5. **Per-guild cryptographic isolation:** Encrypted keys in SQLite use AES-256-GCM with a unique 12-byte nonce and `guild_id` bound as AAD. Never bypass `KeyVault`.
-6. **Zero chat persistence:** Channel messages exist in memory only during summarization and are never written to SQLite, files, or logs.
-7. **Secret redaction:** Pass any upstream error detail through `security/redactor.py` before showing it to users or logging it.
-8. **No secrets in git:** Never commit `.env`, `.key`, `*.db*`, real API keys, or real Discord tokens.
+1. **Ed25519 verification:** Verify every `POST /interactions` request signature against the raw body before parsing JSON.
+2. **Write-only API keys:** Never add a command, button, log line, or error message that displays or exports a stored API key.
+3. **No endpoint leaks in public views:** `/status` must never display the custom endpoint URL or host.
+4. **Mandatory live smoke test before saving:** `/config` and `/model` must verify credentials against the target endpoint before overwriting saved state. Failed checks must preserve the existing working config.
+5. **SSRF protection on every endpoint:** All user-supplied base URLs must pass through `src/security/ssrf.ts` (`validateEndpointUrl` and `safeFetch` with manual redirect validation).
+6. **Per-guild cryptographic isolation:** Encrypted keys in D1 use AES-256-GCM with a unique 12-byte nonce and `guild_id` bound as AAD.
+7. **Zero plaintext chat persistence:** Single-Pass runs finish inside one Workflow step without returning transcript text. Map-Reduce runs encrypt transient chunks with run-bound AAD.
+8. **Secret redaction:** Pass any upstream error detail through `src/security/redactor.ts` before displaying or logging it.
+9. **No secrets in git:** Never commit `.dev.vars`, `.env`, `.key`, `*.db*`, real API keys, or real Discord tokens.
 
 ---
 
@@ -60,28 +55,17 @@ Any PR that weakens these invariants will be rejected:
 
 - **100% English repo and bot UI:** All code, comments, commit messages, documentation, tests, slash command descriptions, embed headers, buttons, and error strings live in plain English.
 - **Strict separation of UI and `/language`:**
-  - All bot UI strings come from `UI_STRINGS` via `t(key, **kwargs)` in `src/tldr_bot/i18n.py`.
-  - `/language` sets the **LLM summary output language only** (passed into prompt instructions in `src/tldr_bot/llm/prompts.py`). Do not wire `prefs.get_language()` back into UI components.
+  - All bot UI strings come from `UI_STRINGS` via `t(key, params)` in `src/i18n.ts`.
+  - `/language` sets the **LLM summary output language only** (passed into `src/llm/prompts.ts`).
 - **Minimalist copy hygiene (enforced in tests):**
   - No exclamation marks (`!`) in `UI_STRINGS`.
   - No em-dashes (`\u2014`) or en-dashes (`\u2013`) in UI copy or docs.
   - No decorative emojis in bot UI labels, buttons, or headings.
   - No references to unrelated third-party AI products in copy or docs.
-- **Quiet UI surfaces:** Keep interactive controls minimal (currently only `Regenerate`, plus `Prev`/`Next` when a summary spans multiple pages). Do not add redundant buttons or tone dropdowns.
 
 ---
 
-## 6. Testing Standards
+## 6. Testing & Migrations
 
-- Every bug fix must include a regression test that would have failed before the fix.
-- Every new feature or edge case must include unit tests under `tests/`.
-- All tests must run **100% offline** with no live Discord or LLM network calls; use `unittest.mock.AsyncMock` / `MagicMock` and `tmp_path` for SQLite tests.
-- Keep `test_guild_language_preferences_sqlite_and_copy_hygiene` green and extend it when adding new global copy or security invariants.
-
----
-
-## 7. Deployment & Infrastructure Rules
-
-- **Railway Dockerfile rules:** Do not add `VOLUME` or `HEALTHCHECK` instructions to `Dockerfile` (Railway's build validator rejects them). Health probing belongs in `railway.toml` and `docker-compose.yml`, served by `src/tldr_bot/health.py` on `HEALTH_PORT` (with automatic `PORT` fallback).
-- **Volume permissions:** Keep `docker-entrypoint.sh` responsible for fixing `/app/data` ownership and dropping privileges to the non-root user (`botuser`, UID `10001`).
-- **Database migrations:** If you change SQLite tables in `src/tldr_bot/storage/database.py`, make schema updates idempotent (`CREATE TABLE IF NOT EXISTS` or guarded `ALTER TABLE`) so existing persistent Railway volumes upgrade cleanly without data loss.
+- All tests under `tests/` must run **100% offline** with mocked `fetch` and `tests/helpers/mock-d1.ts`.
+- Keep D1 migrations under `migrations/` numbered sequentially and idempotent (`CREATE TABLE IF NOT EXISTS`).
