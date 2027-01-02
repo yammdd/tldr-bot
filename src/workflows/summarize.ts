@@ -9,6 +9,7 @@ import { t } from "../i18n";
 import { LLMError, UnifiedLLMClient } from "../llm/client";
 import { computeContextThresholds } from "../llm/presets";
 import {
+  buildImageOcrMessages,
   buildMapChunkMessages,
   buildReduceMessages,
   buildSinglePassMessages,
@@ -16,6 +17,7 @@ import {
 } from "../llm/prompts";
 import {
   extractJsonObject,
+  parseAndValidateImageOcr,
   parseAndValidateSummary,
   stripThinkTags,
   type SummaryResult,
@@ -25,6 +27,7 @@ import { D1KeyVault, type EncryptedBlob } from "../security/vault";
 import { D1Store, makeSummaryCacheKey } from "../storage/d1-store";
 import { fetchChannelMessages } from "../discord/fetcher";
 import {
+  extractMessageMediaCandidates,
   fetchVisionImages,
   selectMediaCandidates,
   type MediaCandidate,
@@ -35,8 +38,10 @@ import {
   type ParticipantStat,
 } from "../discord/preprocessor";
 import { DiscordApiError, DiscordRestClient } from "../discord/rest";
+import type { DiscordMessage } from "../discord/types";
 import { formatLlmError } from "../discord/ui-config";
 import {
+  buildImageOcrEmbed,
   buildSummaryComponents,
   buildSummaryEmbeds,
 } from "../discord/ui-summary";
@@ -117,6 +122,30 @@ function classifyError(err: unknown): Error {
 
 function makeSessionId(): string {
   return crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+}
+
+function cleanOcrCaption(msg: DiscordMessage, maxChars: number): string {
+  let content = msg.content ?? "";
+  const mentionMap = new Map<string, string>();
+  for (const user of msg.mentions ?? []) {
+    if (user.id) {
+      mentionMap.set(
+        user.id,
+        (user.global_name || user.username || "user").trim()
+      );
+    }
+  }
+  content = content.replace(/<@!?(\d+)>/g, (_m, uid: string) => {
+    const name = mentionMap.get(uid);
+    return name ? `@${name}` : "@user";
+  });
+  content = content.replace(/<a?:([a-zA-Z0-9_]+):\d+>/g, ":$1:");
+  content = content.replace(/[ \t]+/g, " ").replace(/\n{2,}/g, "\n").trim();
+  if (content.length > maxChars) {
+    const omitted = content.length - maxChars;
+    content = `${content.slice(0, maxChars).trimEnd()}... [+${omitted} chars truncated]`;
+  }
+  return content;
 }
 
 async function deliverSummary(params: {
@@ -243,6 +272,125 @@ export class SummarizeWorkflow extends WorkflowEntrypoint<
     };
 
     try {
+      if (wf.mode === "image_ocr") {
+        await step.do(
+          "ocr-message-images",
+          {
+            retries: { limit: 1, delay: "2 seconds", backoff: "constant" },
+            timeout: "4 minutes",
+          },
+          async () => {
+            const startedAtMs = Date.now();
+            const targetMsgId = wf.targetMessageId;
+            if (!targetMsgId) {
+              await safePatch(t("ocr_no_images"));
+              return;
+            }
+
+            const [creds, langCode] = await Promise.all([
+              vault.getRuntimeCredentials(wf.guildId),
+              store.getLanguage(wf.guildId, settings.defaultLanguage),
+            ]);
+            if (!creds) {
+              await safePatch(t("not_configured"));
+              return;
+            }
+
+            let targetMsg: DiscordMessage;
+            try {
+              targetMsg = await rest.getChannelMessage(
+                wf.channelId,
+                targetMsgId
+              );
+            } catch (err) {
+              throw classifyError(err);
+            }
+
+            const authorName = (
+              targetMsg.author?.global_name ||
+              targetMsg.author?.username ||
+              "Member"
+            ).trim();
+            const rawCandidates = extractMessageMediaCandidates(targetMsg);
+            const candidates: MediaCandidate[] = rawCandidates.map((item) => ({
+              refId: 1,
+              authorName,
+              kind: item.kind,
+              label: item.label,
+              proxyUrl: item.proxyUrl,
+            }));
+            if (candidates.length === 0) {
+              await safePatch(t("ocr_no_images"));
+              return;
+            }
+
+            const visionImages = await fetchVisionImages(
+              candidates,
+              settings.maxVisionImages,
+              { highRes: true }
+            );
+            if (visionImages.length === 0) {
+              await safePatch(t("ocr_no_images"));
+              return;
+            }
+
+            const msgs = buildImageOcrMessages({
+              channelName: wf.channelName,
+              authorName,
+              messageText: cleanOcrCaption(
+                targetMsg,
+                settings.maxSingleMessageChars
+              ),
+              languageCode: langCode,
+              visionImages,
+            });
+            let resp;
+            try {
+              resp = await llm.completeChat(creds, msgs, {
+                maxTokens: 2048,
+                temperature: 0.2,
+                jsonMode: true,
+              });
+            } catch (err) {
+              throw classifyError(err);
+            }
+
+            if (resp.visionFallback) {
+              await safePatch(
+                t("ocr_vision_unsupported", { model: creds.model })
+              );
+              return;
+            }
+
+            const result = parseAndValidateImageOcr(resp.content, {
+              imagesAnalyzed: visionImages.length,
+              visionFallback: false,
+              elapsedSeconds: (Date.now() - startedAtMs) / 1000,
+              modelUsed: creds.model,
+            });
+            const msgChannelId = targetMsg.channel_id || wf.channelId;
+            const messageJumpUrl = `https://discord.com/channels/${wf.guildId}/${msgChannelId}/${targetMsgId}`;
+            const embed = buildImageOcrEmbed({
+              result,
+              channelName: wf.channelName,
+              authorName,
+              messageJumpUrl,
+              requesterDisplay: wf.requesterDisplay,
+            });
+            await rest.editOriginalInteractionResponse(
+              wf.applicationId,
+              wf.interactionToken,
+              {
+                content: null,
+                embeds: [embed],
+                allowed_mentions: NO_MENTIONS,
+              }
+            );
+          }
+        );
+        return;
+      }
+
       const prepared = await step.do<PrepareOutput>(
         "prepare-or-single-pass",
         {
@@ -371,8 +519,13 @@ export class SummarizeWorkflow extends WorkflowEntrypoint<
 
             const visionImages = await fetchVisionImages(
               conv.mediaCandidates,
-              settings.maxVisionImages
+              settings.maxVisionImages,
+              { highRes: Boolean(wf.imagesOnly) }
             );
+            if (wf.imagesOnly && visionImages.length === 0) {
+              await safePatch(t("summary_no_images_found"));
+              return { done: true };
+            }
 
             const messages = buildSinglePassMessages({
               channelName: wf.channelName,
@@ -394,6 +547,13 @@ export class SummarizeWorkflow extends WorkflowEntrypoint<
               });
             } catch (err) {
               throw classifyError(err);
+            }
+
+            if (wf.imagesOnly && resp.visionFallback) {
+              await safePatch(
+                t("ocr_vision_unsupported", { model: creds.model })
+              );
+              return { done: true };
             }
 
             const result = parseAndValidateSummary(resp.content, {
@@ -552,7 +712,8 @@ export class SummarizeWorkflow extends WorkflowEntrypoint<
                 }
                 const visionImages = await fetchVisionImages(
                   chunkMedia,
-                  Math.min(4, settings.maxVisionImages)
+                  Math.min(4, settings.maxVisionImages),
+                  { highRes: Boolean(wf.imagesOnly) }
                 );
                 const mapMsgs = buildMapChunkMessages({
                   chunkIndex: idx,
@@ -621,6 +782,17 @@ export class SummarizeWorkflow extends WorkflowEntrypoint<
             totalImagesAnalyzed += out.imagesAnalyzed;
             if (out.visionFallback) anyVisionFallback = true;
             segments.push(JSON.parse(out.segmentJsonStr));
+          }
+
+          if (wf.imagesOnly && totalImagesAnalyzed === 0) {
+            await safePatch(t("summary_no_images_found"));
+            return;
+          }
+          if (wf.imagesOnly && anyVisionFallback) {
+            await safePatch(
+              t("ocr_vision_unsupported", { model: creds.model })
+            );
+            return;
           }
 
           const reduceMsgs = buildReduceMessages({

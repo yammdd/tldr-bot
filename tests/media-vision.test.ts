@@ -61,14 +61,14 @@ describe("media URL parsing and allowlist", () => {
     expect(resized.searchParams.get("ex")).toBe("67abc");
     expect(resized.searchParams.get("is")).toBe("67000");
     expect(resized.searchParams.get("hm")).toBe("deadbeef");
-    expect(resized.searchParams.get("width")).toBe("1024");
-    expect(resized.searchParams.get("height")).toBe("1024");
+    expect(resized.searchParams.get("width")).toBe("512");
+    expect(resized.searchParams.get("height")).toBe("512");
     expect(resized.searchParams.get("format")).toBe("jpeg");
 
-    const resized512 = new URL(buildResizedMediaUrl(signed, "image", 512));
-    expect(resized512.searchParams.get("width")).toBe("512");
-    expect(resized512.searchParams.get("height")).toBe("512");
-    expect(resized512.searchParams.get("format")).toBe("jpeg");
+    const resized1024 = new URL(buildResizedMediaUrl(signed, "image", 1024));
+    expect(resized1024.searchParams.get("width")).toBe("1024");
+    expect(resized1024.searchParams.get("height")).toBe("1024");
+    expect(resized1024.searchParams.get("format")).toBe("jpeg");
 
     const gifResized = new URL(buildResizedMediaUrl(signed, "gif"));
     expect(gifResized.searchParams.get("width")).toBe("384");
@@ -115,7 +115,7 @@ describe("selectMediaCandidates and fetchVisionImages", () => {
     expect(selected[9]?.refId).toBe(13);
   });
 
-  it("downloads valid images with 1024px -> 512px -> raw fallback, skips invalid MIME and oversized blobs", async () => {
+  it("uses 512px directly for standard mode and tiers 1024px -> 512px without raw-oversize waste in highRes mode", async () => {
     const tinyJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
     const bigBytes = new Uint8Array(MAX_SINGLE_IMAGE_BYTES + 10);
     const requestedUrls: string[] = [];
@@ -123,16 +123,10 @@ describe("selectMediaCandidates and fetchVisionImages", () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       requestedUrls.push(url);
-      if (url.includes("retry.png") && url.includes("width=1024")) {
+      if (url.includes("http-fail.png") && url.includes("width=")) {
         return new Response("not found", { status: 404 });
       }
-      if (url.includes("retry.png") && url.includes("width=512")) {
-        return new Response(bigBytes, {
-          status: 200,
-          headers: { "content-type": "image/jpeg" },
-        });
-      }
-      if (url.includes("retry.png")) {
+      if (url.includes("http-fail.png")) {
         return new Response(tinyJpeg, {
           status: 200,
           headers: { "content-type": "image/jpeg" },
@@ -153,29 +147,54 @@ describe("selectMediaCandidates and fetchVisionImages", () => {
           headers: { "content-type": "image/jpeg" },
         });
       }
+      if (url.includes("huge-both.png")) {
+        return new Response(bigBytes, {
+          status: 200,
+          headers: { "content-type": "image/png" },
+        });
+      }
+      if (url.includes("std.png")) {
+        return new Response(tinyJpeg, {
+          status: 200,
+          headers: { "content-type": "image/jpeg" },
+        });
+      }
       if (url.includes("html.png")) {
         return new Response("<html>nope</html>", {
           status: 200,
           headers: { "content-type": "text/html" },
         });
       }
-      if (url.includes("huge.png")) {
-        return new Response(bigBytes, {
-          status: 200,
-          headers: { "content-type": "image/png" },
-        });
-      }
       throw new Error("network boom");
     });
 
-    const result = await fetchVisionImages(
+    // Standard mode: 512px directly (no 1024px request)
+    const stdResult = await fetchVisionImages(
       [
         {
           refId: 1,
           authorName: "Alice",
           kind: "image",
-          label: "retry.png",
-          proxyUrl: "https://media.discordapp.net/retry.png?ex=1",
+          label: "std.png",
+          proxyUrl: "https://media.discordapp.net/std.png?ex=1",
+        },
+      ],
+      10
+    );
+    expect(stdResult).toHaveLength(1);
+    const stdCalls = requestedUrls.filter((u) => u.includes("std.png"));
+    expect(stdCalls).toHaveLength(1);
+    expect(stdCalls[0]).toContain("width=512");
+
+    // High-res mode: 1024px -> 512px -> raw only on HTTP errors (never on oversize)
+    const highResResult = await fetchVisionImages(
+      [
+        {
+          refId: 1,
+          authorName: "Alice",
+          kind: "image",
+          label: "http-fail.png",
+          proxyUrl: "https://media.discordapp.net/http-fail.png?ex=1",
         },
         {
           refId: 2,
@@ -195,8 +214,8 @@ describe("selectMediaCandidates and fetchVisionImages", () => {
           refId: 4,
           authorName: "Carol",
           kind: "image",
-          label: "huge.png",
-          proxyUrl: "https://media.discordapp.net/huge.png?ex=1",
+          label: "huge-both.png",
+          proxyUrl: "https://media.discordapp.net/huge-both.png?ex=1",
         },
         {
           refId: 5,
@@ -206,19 +225,20 @@ describe("selectMediaCandidates and fetchVisionImages", () => {
           proxyUrl: "https://media.discordapp.net/broken.png?ex=1",
         },
       ],
-      10
+      10,
+      { highRes: true }
     );
 
-    expect(result).toHaveLength(2);
-    expect(result.map((r) => r.refId)).toEqual([1, 2]);
-    expect(result[0]?.dataUrl.startsWith("data:image/jpeg;base64,")).toBe(true);
-    expect(result[1]?.dataUrl.startsWith("data:image/jpeg;base64,")).toBe(true);
+    expect(highResResult).toHaveLength(2);
+    expect(highResResult.map((r) => r.refId)).toEqual([1, 2]);
+    expect(highResResult[0]?.dataUrl.startsWith("data:image/jpeg;base64,")).toBe(true);
+    expect(highResResult[1]?.dataUrl.startsWith("data:image/jpeg;base64,")).toBe(true);
 
-    const retryCalls = requestedUrls.filter((u) => u.includes("retry.png"));
-    expect(retryCalls).toHaveLength(3);
-    expect(retryCalls[0]).toContain("width=1024");
-    expect(retryCalls[1]).toContain("width=512");
-    expect(retryCalls[2]).not.toContain("width=");
+    const httpFailCalls = requestedUrls.filter((u) => u.includes("http-fail.png"));
+    expect(httpFailCalls).toHaveLength(3);
+    expect(httpFailCalls[0]).toContain("width=1024");
+    expect(httpFailCalls[1]).toContain("width=512");
+    expect(httpFailCalls[2]).not.toContain("width=");
 
     const downscaleCalls = requestedUrls.filter((u) =>
       u.includes("downscale.png")
@@ -226,6 +246,12 @@ describe("selectMediaCandidates and fetchVisionImages", () => {
     expect(downscaleCalls).toHaveLength(2);
     expect(downscaleCalls[0]).toContain("width=1024");
     expect(downscaleCalls[1]).toContain("width=512");
+
+    // Must stop at 512px when oversized instead of wasting a 3rd subrequest on raw original
+    const hugeBothCalls = requestedUrls.filter((u) => u.includes("huge-both.png"));
+    expect(hugeBothCalls).toHaveLength(2);
+    expect(hugeBothCalls[0]).toContain("width=1024");
+    expect(hugeBothCalls[1]).toContain("width=512");
   });
 });
 
@@ -431,6 +457,13 @@ describe("UnifiedLLMClient multimodal auto-fallback", () => {
         },
       ],
     });
+    const stdParts = messages[1]?.content as Array<{
+      type: string;
+      image_url?: { detail?: string };
+    }>;
+    expect(
+      stdParts.find((p) => p.type === "image_url")?.image_url?.detail
+    ).toBe("low");
 
     const client = new UnifiedLLMClient({ requestTimeoutSeconds: 15 });
     const res = await client.completeChat(

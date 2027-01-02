@@ -52,7 +52,7 @@ function buildUserContentWithImages(
       type: "image_url",
       image_url: {
         url: img.dataUrl,
-        detail: img.kind === "gif" ? "low" : highDetail ? "high" : "auto",
+        detail: img.kind === "gif" ? "low" : highDetail ? "high" : "low",
       },
     });
   }

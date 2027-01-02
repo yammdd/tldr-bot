@@ -138,7 +138,9 @@ export const UI_STRINGS: Readonly<Record<string, string>> = {
   help_usage_body:
     "- `/tldr count:500`: summarize the last 500 messages\n" +
     "- `/tldr since:6h`: summarize by timeframe (`30m`, `2h`, `24h`, `3d`, `today`)\n" +
+    "- `/tldr images_only:True`: summarize only shared images, screenshots, and OCR text\n" +
     "- Right-click any message > **Apps > TL;DR from here**: catch up from that exact message\n" +
+    "- Right-click any message > **Apps > Summarize images**: describe and OCR images on that message\n" +
     "- Summaries are visible to everyone by default; set `private:True` to keep one private",
   help_footer: "Write-Only | Chat messages are never stored on disk",
   unexpected_command_error:

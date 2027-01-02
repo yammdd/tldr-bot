@@ -14,6 +14,8 @@ export interface SummarizeWorkflowParams {
   afterMessageId?: string;
   focusQuery?: string;
   imagesOnly?: boolean;
+  mode?: "tldr" | "image_ocr";
+  targetMessageId?: string;
   scopeTag: string;
   isPrivate: boolean;
   bypassCache: boolean;
