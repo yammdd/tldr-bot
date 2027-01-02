@@ -78,8 +78,9 @@
 
 | Command / Action | Permission | Description |
 | :--- | :--- | :--- |
-| `/tldr [count] [since] [focus] [private]` | Everyone | Summarize recent channel messages publicly by default, or set `private:True` |
+| `/tldr [count] [since] [focus] [private] [images_only]` | Everyone | Summarize recent channel messages (or only shared images/OCR with `images_only:True`); set `private:True` for private view |
 | Right-click message > **Apps > TL;DR from here** | Everyone | Summarize everything from the selected message up to the present |
+| Right-click message > **Apps > Summarize images** | Everyone | Describe and extract OCR text from static images or GIFs on a single message |
 | `/config` | Owner or Role > Bot | Pick a provider or custom endpoint, enter an API key privately, and run a live smoke test |
 | `/model [model_id]` | Owner or Role > Bot | Fetch chat models from the active endpoint and switch models without re-entering the API key |
 | `/language` | Owner or Role > Bot | Set the server summary output language (`en`, `vi`, `ja`, `ko`, `zh`, `auto`; default `en`) |

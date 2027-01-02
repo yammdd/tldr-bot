@@ -1,17 +1,50 @@
 import { describe, expect, it } from "vitest";
-import { buildSummaryEmbeds, COLOR_INK_SLATE, COLOR_TERRACOTTA } from "../src/discord/ui-summary";
+import { APPLICATION_COMMANDS } from "../src/discord/commands";
+import {
+  buildImageOcrEmbed,
+  buildSummaryEmbeds,
+  COLOR_INK_SLATE,
+  COLOR_TERRACOTTA,
+} from "../src/discord/ui-summary";
 import { UI_STRINGS } from "../src/i18n";
 
+const EMOJI_RE = /\p{Extended_Pictographic}/u;
+
 describe("UI copy hygiene", () => {
-  it("contains zero exclamation marks, em/en-dashes, or third-party AI brand copy", () => {
+  it("contains zero exclamation marks, em/en-dashes, decorative emojis, or third-party AI brand copy", () => {
     for (const [key, value] of Object.entries(UI_STRINGS)) {
       expect(value, `Exclamation mark in ${key}`).not.toContain("!");
       expect(value, `Em-dash in ${key}`).not.toContain("\u2014");
       expect(value, `En-dash in ${key}`).not.toContain("\u2013");
+      expect(EMOJI_RE.test(value), `Decorative emoji in ${key}`).toBe(false);
       expect(value.toLowerCase(), `Brand copy in ${key}`).not.toContain(
         "meta ai"
       );
     }
+
+    for (const cmd of APPLICATION_COMMANDS) {
+      const texts = [
+        cmd.name,
+        cmd.description ?? "",
+        ...(cmd.options ?? []).map((o) => String(o.description ?? "")),
+      ];
+      for (const text of texts) {
+        expect(text).not.toContain("!");
+        expect(text).not.toContain("\u2014");
+        expect(text).not.toContain("\u2013");
+        expect(EMOJI_RE.test(text)).toBe(false);
+      }
+    }
+
+    const tldrCmd = APPLICATION_COMMANDS.find((c) => c.name === "tldr");
+    expect(
+      tldrCmd?.options?.some((o) => o.name === "images_only" && o.type === 5)
+    ).toBe(true);
+    expect(
+      APPLICATION_COMMANDS.some(
+        (c) => c.name === "Summarize images" && c.type === 3
+      )
+    ).toBe(true);
   });
 });
 
@@ -90,5 +123,123 @@ describe("buildSummaryEmbeds privacy and pagination", () => {
     expect(
       privateEmbeds[0]?.fields?.some((f) => f.name === "Mentions of you")
     ).toBe(true);
+  });
+
+  it("renders Images & screenshots section, sanitizes OCR backticks, preserves jump links, and shows vision fallback note", () => {
+    const embeds = buildSummaryEmbeds({
+      result: {
+        ...baseResult,
+        visionFallback: true,
+        imagesAnalyzed: 1,
+        imageSummaries: [
+          {
+            label: "error.png",
+            sharedBy: "Alice",
+            summary: "Screenshot of a deployment failure in the worker console.",
+            extractedText: "TypeError: `env.DB` is undefined\nline 42",
+            refId: 1,
+          },
+        ],
+      },
+      conv: baseConv,
+      channelName: "general",
+      publicShare: true,
+      requesterDisplay: "Bob",
+    });
+
+    const first = embeds[0];
+    expect(first?.description).toContain(
+      "Note: the active model (gemini-2.5-flash) does not accept image input, so attached images were skipped."
+    );
+    const imgField = first?.fields?.find(
+      (f) => f.name === "Images & screenshots"
+    );
+    expect(imgField).toBeDefined();
+    expect(imgField?.value).toContain("**error.png** (**Alice**):");
+    expect(imgField?.value).toContain(
+      "Text: `TypeError: 'env.DB' is undefined line 42`"
+    );
+    expect(imgField?.value).toContain(
+      "([jump](https://discord.com/channels/1/2/3))"
+    );
+  });
+});
+
+describe("buildImageOcrEmbed", () => {
+  it("renders overview, escaped OCR code blocks, jump link, footer, and enforces Discord limits", () => {
+    const embed = buildImageOcrEmbed({
+      result: {
+        overview: "Two screenshots from the staging rollout.",
+        images: [
+          {
+            label: "terminal.png",
+            summary: "Shows wrangler deploy output.",
+            extractedText: "```ts\nconst ok = true;\n```",
+          },
+          {
+            label: "metrics.png",
+            summary: "Latency stayed under 40ms.",
+            extractedText: "",
+          },
+        ],
+        rawFallbackMarkdown: null,
+        imagesAnalyzed: 2,
+        visionFallback: false,
+        elapsedSeconds: 1.25,
+        modelUsed: "gemini-2.5-flash",
+      },
+      channelName: "ops",
+      authorName: "Alice",
+      messageJumpUrl: "https://discord.com/channels/1/2/3",
+      requesterDisplay: "Bob",
+    });
+
+    expect(embed.title).toBe("Image Summary | #ops");
+    expect(embed.color).toBe(COLOR_INK_SLATE);
+    expect(embed.description).toContain(
+      "**Alice** ([jump](https://discord.com/channels/1/2/3))"
+    );
+    expect(embed.description).toContain(
+      "Two screenshots from the staging rollout."
+    );
+    expect(embed.fields).toHaveLength(2);
+    expect(embed.fields?.[0]?.name).toBe("1. terminal.png");
+    expect(embed.fields?.[0]?.value).toContain("**Text:**\n```\n'''ts");
+    expect(embed.fields?.[1]?.name).toBe("2. metrics.png");
+    expect(embed.fields?.[1]?.value).toBe("Latency stayed under 40ms.");
+    expect(embed.footer?.text).toBe(
+      "Requested by Bob | 2 image(s) | 1.3s | gemini-2.5-flash"
+    );
+
+    const largeEmbed = buildImageOcrEmbed({
+      result: {
+        overview: "Large batch of dense screenshots.",
+        images: Array.from({ length: 10 }, (_, idx) => ({
+          label: `page-${idx + 1}.png`,
+          summary: "Summary ".repeat(60),
+          extractedText: "line of extracted ocr text ".repeat(55),
+        })),
+        rawFallbackMarkdown: null,
+        imagesAnalyzed: 10,
+        visionFallback: false,
+        elapsedSeconds: 2.0,
+        modelUsed: "gpt-4o",
+      },
+      channelName: "docs",
+      authorName: "Alice",
+      messageJumpUrl: "https://discord.com/channels/1/2/99",
+      requesterDisplay: "Bob",
+    });
+
+    let totalChars =
+      (largeEmbed.title?.length ?? 0) +
+      (largeEmbed.description?.length ?? 0) +
+      (largeEmbed.footer?.text.length ?? 0);
+    for (const f of largeEmbed.fields ?? []) {
+      expect(f.name.length).toBeLessThanOrEqual(256);
+      expect(f.value.length).toBeLessThanOrEqual(1024);
+      totalChars += f.name.length + f.value.length;
+    }
+    expect(totalChars).toBeLessThanOrEqual(5200);
   });
 });

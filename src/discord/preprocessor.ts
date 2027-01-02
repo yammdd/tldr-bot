@@ -1,7 +1,10 @@
 import type { TranscriptTurn } from "../llm/token-budget";
 import {
   extractGifSlug,
-  isAllowedDiscordMediaUrl,
+  extractMessageMediaCandidates,
+  isGifAttachment,
+  isStaticImageAttachment,
+  isVideoAttachment,
   type MediaCandidate,
 } from "./media";
 import type { DiscordMessage, DiscordUser } from "./types";
@@ -122,79 +125,6 @@ const GIF_HOST_URL_RE =
   /https?:\/\/(?:www\.)?(?:tenor\.com\/view\/|giphy\.com\/gifs\/|media\.giphy\.com\/media\/)\S+/gi;
 const BARE_URL_ONLY_RE = /^\s*https?:\/\/\S+\s*$/i;
 
-function isStaticImageAttachment(filename: string, contentType: string): boolean {
-  if (
-    contentType === "image/png" ||
-    contentType === "image/jpeg" ||
-    contentType === "image/webp"
-  ) {
-    return true;
-  }
-  return /\.(png|jpg|jpeg|webp)$/i.test(filename);
-}
-
-function isGifAttachment(filename: string, contentType: string): boolean {
-  return contentType === "image/gif" || /\.gif$/i.test(filename);
-}
-
-function isVideoAttachment(filename: string, contentType: string): boolean {
-  return (
-    contentType.startsWith("video/") || /\.(mp4|mov|webm)$/i.test(filename)
-  );
-}
-
-function extractMessageMediaCandidates(
-  msg: DiscordMessage
-): Array<Pick<MediaCandidate, "kind" | "label" | "proxyUrl">> {
-  const out: Array<Pick<MediaCandidate, "kind" | "label" | "proxyUrl">> = [];
-
-  for (const att of msg.attachments ?? []) {
-    const filename = att.filename || "file";
-    const ctype = (att.content_type ?? "").toLowerCase();
-    if (isVideoAttachment(filename, ctype)) continue;
-
-    const candidateUrl = att.proxy_url || att.url || "";
-    if (!isAllowedDiscordMediaUrl(candidateUrl)) continue;
-
-    if (isStaticImageAttachment(filename, ctype)) {
-      out.push({ kind: "image", label: filename.slice(0, 48), proxyUrl: candidateUrl });
-    } else if (isGifAttachment(filename, ctype)) {
-      out.push({ kind: "gif", label: filename.slice(0, 48), proxyUrl: candidateUrl });
-    }
-  }
-
-  for (const embed of (msg.embeds ?? []).slice(0, 2)) {
-    const embedType = (embed.type ?? "").toLowerCase();
-    if (embedType === "video") continue;
-
-    if (embedType === "gifv") {
-      const thumbUrl = embed.thumbnail?.proxy_url || "";
-      if (isAllowedDiscordMediaUrl(thumbUrl)) {
-        const slug = embed.url ? extractGifSlug(embed.url) : null;
-        out.push({
-          kind: "gif",
-          label: slug ?? "gif",
-          proxyUrl: thumbUrl,
-        });
-      }
-      continue;
-    }
-
-    if (embedType === "image") {
-      const imgUrl = embed.image?.proxy_url || embed.thumbnail?.proxy_url || "";
-      if (isAllowedDiscordMediaUrl(imgUrl)) {
-        out.push({
-          kind: "image",
-          label: (embed.title ?? "image").slice(0, 48),
-          proxyUrl: imgUrl,
-        });
-      }
-    }
-  }
-
-  return out;
-}
-
 function formatAttachmentsAndEmbeds(
   msg: DiscordMessage,
   seenGifSlugs: Set<string>
@@ -206,7 +136,13 @@ function formatAttachmentsAndEmbeds(
     if (isGifAttachment(filename, ctype)) {
       tags.push(`[gif: ${filename}]`);
     } else if (isStaticImageAttachment(filename, ctype)) {
-      tags.push(`[img: ${filename}]`);
+      const alt = (att.description ?? "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 80);
+      tags.push(
+        alt ? `[img: ${filename} - alt: ${alt}]` : `[img: ${filename}]`
+      );
     } else if (isVideoAttachment(filename, ctype)) {
       tags.push(`[video: ${filename}]`);
     } else {

@@ -41,6 +41,7 @@ export interface LLMResponse {
   readonly content: string;
   readonly promptTokens: number;
   readonly completionTokens: number;
+  readonly visionFallback?: boolean;
 }
 
 interface RawChoice {
@@ -346,9 +347,14 @@ export class UnifiedLLMClient {
     initialBody: Record<string, unknown>,
     timeoutMs: number,
     maxRetries: number
-  ): Promise<{ data: RawCompletionResponse; sentJsonFormat: boolean }> {
+  ): Promise<{
+    data: RawCompletionResponse;
+    sentJsonFormat: boolean;
+    strippedMultimodal: boolean;
+  }> {
     const body = { ...initialBody };
     const model = String(body.model ?? "");
+    let strippedMultimodal = false;
 
     for (let i = 0; i < 4; i += 1) {
       try {
@@ -363,6 +369,7 @@ export class UnifiedLLMClient {
         return {
           data: (await res.json()) as RawCompletionResponse,
           sentJsonFormat: "response_format" in body,
+          strippedMultimodal,
         };
       } catch (err) {
         if (!(err instanceof LLMError) || err.code !== "err_bad_request") {
@@ -376,6 +383,7 @@ export class UnifiedLLMClient {
           hasMultimodalContent(body.messages as ChatMessage[])
         ) {
           body.messages = stripMultimodalToText(body.messages as ChatMessage[]);
+          strippedMultimodal = true;
           changed = true;
         }
         if (
@@ -415,6 +423,7 @@ export class UnifiedLLMClient {
     return {
       data: (await res.json()) as RawCompletionResponse,
       sentJsonFormat: "response_format" in body,
+      strippedMultimodal,
     };
   }
 
@@ -619,6 +628,9 @@ export class UnifiedLLMClient {
       initialBody.response_format = { type: "json_object" };
     }
 
+    const initialHadMultimodal = hasMultimodalContent(messages);
+    let visionFallback = false;
+
     const firstAttempt = await this.callWithParamFallback(
       normalizedBaseUrl,
       creds.apiKey,
@@ -626,16 +638,22 @@ export class UnifiedLLMClient {
       this.requestTimeoutMs,
       1
     );
+    if (initialHadMultimodal && firstAttempt.strippedMultimodal) {
+      visionFallback = true;
+    }
     let response = firstAttempt.data;
     let content = extractChoiceText(response);
     let promptTokens = Number(response.usage?.prompt_tokens ?? 0) || 0;
     let completionTokens = Number(response.usage?.completion_tokens ?? 0) || 0;
 
     // Recovery 1: retry without response_format (and plain text) if empty HTTP 200 returned.
-    const textOnlyMessages = hasMultimodalContent(messages)
+    const textOnlyMessages = initialHadMultimodal
       ? stripMultimodalToText(messages)
       : messages;
-    if (!content.trim() && (firstAttempt.sentJsonFormat || hasMultimodalContent(messages))) {
+    if (!content.trim() && (firstAttempt.sentJsonFormat || initialHadMultimodal)) {
+      if (initialHadMultimodal) {
+        visionFallback = true;
+      }
       const retryAttempt = await this.callWithParamFallback(
         normalizedBaseUrl,
         creds.apiKey,
@@ -656,6 +674,9 @@ export class UnifiedLLMClient {
 
     // Recovery 2: SSE streaming fallback for proxies returning empty non-streaming bodies.
     if (!content.trim()) {
+      if (initialHadMultimodal) {
+        visionFallback = true;
+      }
       const streamed = await this.streamFallback(
         normalizedBaseUrl,
         creds.apiKey,
@@ -685,6 +706,7 @@ export class UnifiedLLMClient {
       content: content.trim(),
       promptTokens,
       completionTokens,
+      visionFallback,
     };
   }
 }

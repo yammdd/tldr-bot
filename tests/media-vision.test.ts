@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildResizedMediaUrl,
   extractGifSlug,
+  extractMessageMediaCandidates,
   fetchVisionImages,
   isAllowedDiscordMediaUrl,
   MAX_SINGLE_IMAGE_BYTES,
@@ -11,7 +12,10 @@ import {
 import { preprocessMessages } from "../src/discord/preprocessor";
 import type { DiscordMessage } from "../src/discord/types";
 import { UnifiedLLMClient } from "../src/llm/client";
-import { buildSinglePassMessages } from "../src/llm/prompts";
+import {
+  buildImageOcrMessages,
+  buildSinglePassMessages,
+} from "../src/llm/prompts";
 
 describe("media URL parsing and allowlist", () => {
   it("extracts readable GIF slugs from Tenor and Giphy URLs", () => {
@@ -61,6 +65,11 @@ describe("media URL parsing and allowlist", () => {
     expect(resized.searchParams.get("height")).toBe("512");
     expect(resized.searchParams.get("format")).toBe("jpeg");
 
+    const resized1024 = new URL(buildResizedMediaUrl(signed, "image", 1024));
+    expect(resized1024.searchParams.get("width")).toBe("1024");
+    expect(resized1024.searchParams.get("height")).toBe("1024");
+    expect(resized1024.searchParams.get("format")).toBe("jpeg");
+
     const gifResized = new URL(buildResizedMediaUrl(signed, "gif"));
     expect(gifResized.searchParams.get("width")).toBe("384");
 
@@ -106,16 +115,45 @@ describe("selectMediaCandidates and fetchVisionImages", () => {
     expect(selected[9]?.refId).toBe(13);
   });
 
-  it("downloads valid images, retries unresized URL on 404, skips invalid MIME and oversized blobs", async () => {
+  it("uses 512px directly for standard mode and tiers 1024px -> 512px without raw-oversize waste in highRes mode", async () => {
     const tinyJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
     const bigBytes = new Uint8Array(MAX_SINGLE_IMAGE_BYTES + 10);
+    const requestedUrls: string[] = [];
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
-      if (url.includes("retry.png") && url.includes("width=512")) {
+      requestedUrls.push(url);
+      if (url.includes("http-fail.png") && url.includes("width=")) {
         return new Response("not found", { status: 404 });
       }
-      if (url.includes("retry.png")) {
+      if (url.includes("http-fail.png")) {
+        return new Response(tinyJpeg, {
+          status: 200,
+          headers: { "content-type": "image/jpeg" },
+        });
+      }
+      if (url.includes("downscale.png") && url.includes("width=1024")) {
+        return new Response("oversized", {
+          status: 200,
+          headers: {
+            "content-type": "image/jpeg",
+            "content-length": String(MAX_SINGLE_IMAGE_BYTES + 2048),
+          },
+        });
+      }
+      if (url.includes("downscale.png") && url.includes("width=512")) {
+        return new Response(tinyJpeg, {
+          status: 200,
+          headers: { "content-type": "image/jpeg" },
+        });
+      }
+      if (url.includes("huge-both.png")) {
+        return new Response(bigBytes, {
+          status: 200,
+          headers: { "content-type": "image/png" },
+        });
+      }
+      if (url.includes("std.png")) {
         return new Response(tinyJpeg, {
           status: 200,
           headers: { "content-type": "image/jpeg" },
@@ -127,52 +165,93 @@ describe("selectMediaCandidates and fetchVisionImages", () => {
           headers: { "content-type": "text/html" },
         });
       }
-      if (url.includes("huge.png")) {
-        return new Response(bigBytes, {
-          status: 200,
-          headers: { "content-type": "image/png" },
-        });
-      }
       throw new Error("network boom");
     });
 
-    const result = await fetchVisionImages(
+    // Standard mode: 512px directly (no 1024px request)
+    const stdResult = await fetchVisionImages(
       [
         {
           refId: 1,
           authorName: "Alice",
           kind: "image",
-          label: "retry.png",
-          proxyUrl: "https://media.discordapp.net/retry.png?ex=1",
+          label: "std.png",
+          proxyUrl: "https://media.discordapp.net/std.png?ex=1",
+        },
+      ],
+      10
+    );
+    expect(stdResult).toHaveLength(1);
+    const stdCalls = requestedUrls.filter((u) => u.includes("std.png"));
+    expect(stdCalls).toHaveLength(1);
+    expect(stdCalls[0]).toContain("width=512");
+
+    // High-res mode: 1024px -> 512px -> raw only on HTTP errors (never on oversize)
+    const highResResult = await fetchVisionImages(
+      [
+        {
+          refId: 1,
+          authorName: "Alice",
+          kind: "image",
+          label: "http-fail.png",
+          proxyUrl: "https://media.discordapp.net/http-fail.png?ex=1",
         },
         {
           refId: 2,
+          authorName: "Eve",
+          kind: "image",
+          label: "downscale.png",
+          proxyUrl: "https://media.discordapp.net/downscale.png?ex=1",
+        },
+        {
+          refId: 3,
           authorName: "Bob",
           kind: "image",
           label: "html.png",
           proxyUrl: "https://media.discordapp.net/html.png?ex=1",
         },
         {
-          refId: 3,
+          refId: 4,
           authorName: "Carol",
           kind: "image",
-          label: "huge.png",
-          proxyUrl: "https://media.discordapp.net/huge.png?ex=1",
+          label: "huge-both.png",
+          proxyUrl: "https://media.discordapp.net/huge-both.png?ex=1",
         },
         {
-          refId: 4,
+          refId: 5,
           authorName: "Dave",
           kind: "image",
           label: "broken.png",
           proxyUrl: "https://media.discordapp.net/broken.png?ex=1",
         },
       ],
-      10
+      10,
+      { highRes: true }
     );
 
-    expect(result).toHaveLength(1);
-    expect(result[0]?.refId).toBe(1);
-    expect(result[0]?.dataUrl.startsWith("data:image/jpeg;base64,")).toBe(true);
+    expect(highResResult).toHaveLength(2);
+    expect(highResResult.map((r) => r.refId)).toEqual([1, 2]);
+    expect(highResResult[0]?.dataUrl.startsWith("data:image/jpeg;base64,")).toBe(true);
+    expect(highResResult[1]?.dataUrl.startsWith("data:image/jpeg;base64,")).toBe(true);
+
+    const httpFailCalls = requestedUrls.filter((u) => u.includes("http-fail.png"));
+    expect(httpFailCalls).toHaveLength(3);
+    expect(httpFailCalls[0]).toContain("width=1024");
+    expect(httpFailCalls[1]).toContain("width=512");
+    expect(httpFailCalls[2]).not.toContain("width=");
+
+    const downscaleCalls = requestedUrls.filter((u) =>
+      u.includes("downscale.png")
+    );
+    expect(downscaleCalls).toHaveLength(2);
+    expect(downscaleCalls[0]).toContain("width=1024");
+    expect(downscaleCalls[1]).toContain("width=512");
+
+    // Must stop at 512px when oversized instead of wasting a 3rd subrequest on raw original
+    const hugeBothCalls = requestedUrls.filter((u) => u.includes("huge-both.png"));
+    expect(hugeBothCalls).toHaveLength(2);
+    expect(hugeBothCalls[0]).toContain("width=1024");
+    expect(hugeBothCalls[1]).toContain("width=512");
   });
 });
 
@@ -250,6 +329,88 @@ describe("preprocessor media enrichment (skip videos)", () => {
       conv.mediaCandidates.some((m) => m.proxyUrl.includes("vid/thumb"))
     ).toBe(false);
   });
+
+  it("extracts rich/article/link embed images and attachment alt-text descriptions", () => {
+    const alice = { id: "1", username: "alice", global_name: "Alice" };
+    const msg: DiscordMessage = {
+      id: "201",
+      type: 0,
+      author: alice,
+      content: "Check the error log and release post",
+      attachments: [
+        {
+          filename: "stacktrace.png",
+          content_type: "image/png",
+          description: "  TypeError at   line 42 in worker.ts  ",
+          proxy_url:
+            "https://media.discordapp.net/attachments/1/2/stacktrace.png?ex=1",
+        },
+        {
+          filename: "untrusted.png",
+          content_type: "image/png",
+          proxy_url: "https://evil.example.com/untrusted.png",
+        },
+      ],
+      embeds: [
+        {
+          type: "rich",
+          title: "Deploy Dashboard",
+          image: {
+            proxy_url:
+              "https://images-ext-1.discordapp.net/external/rich/dashboard.png",
+          },
+        },
+        {
+          type: "article",
+          title: "Release Notes",
+          image: {
+            proxy_url:
+              "https://images-ext-2.discordapp.net/external/article/banner.png",
+          },
+        },
+        {
+          type: "video",
+          title: "Trailer",
+          image: {
+            proxy_url:
+              "https://images-ext-1.discordapp.net/external/video/frame.png",
+          },
+        },
+      ],
+      timestamp: "2026-01-01T10:05:00Z",
+    };
+
+    const extracted = extractMessageMediaCandidates(msg);
+    expect(extracted).toHaveLength(3);
+    expect(extracted[0]).toEqual({
+      kind: "image",
+      label: "stacktrace.png (TypeError at line 42 in worker.ts)",
+      proxyUrl:
+        "https://media.discordapp.net/attachments/1/2/stacktrace.png?ex=1",
+    });
+    expect(extracted[1]).toEqual({
+      kind: "image",
+      label: "Deploy Dashboard",
+      proxyUrl:
+        "https://images-ext-1.discordapp.net/external/rich/dashboard.png",
+    });
+    expect(extracted[2]).toEqual({
+      kind: "image",
+      label: "Release Notes",
+      proxyUrl:
+        "https://images-ext-2.discordapp.net/external/article/banner.png",
+    });
+
+    const conv = preprocessMessages([msg], {
+      guildId: "77",
+      channelId: "88",
+    });
+    const text = conv.turns.map((t) => t.textLine).join("\n");
+    expect(text).toContain(
+      "[img: stacktrace.png - alt: TypeError at line 42 in worker.ts]"
+    );
+    expect(conv.mediaCandidates).toHaveLength(3);
+  });
 });
 
 describe("UnifiedLLMClient multimodal auto-fallback", () => {
@@ -296,6 +457,13 @@ describe("UnifiedLLMClient multimodal auto-fallback", () => {
         },
       ],
     });
+    const stdParts = messages[1]?.content as Array<{
+      type: string;
+      image_url?: { detail?: string };
+    }>;
+    expect(
+      stdParts.find((p) => p.type === "image_url")?.image_url?.detail
+    ).toBe("low");
 
     const client = new UnifiedLLMClient({ requestTimeoutSeconds: 15 });
     const res = await client.completeChat(
@@ -316,5 +484,89 @@ describe("UnifiedLLMClient multimodal auto-fallback", () => {
     const secondUser = (sentBodies[1]?.messages as Array<{ content: unknown }>)[1];
     expect(typeof secondUser?.content).toBe("string");
     expect(res.content).toBe('{"overview":"fallback ok"}');
+    expect(res.visionFallback).toBe(true);
+  });
+
+  it("tracks visionFallback=false on multimodal success and visionFallback=true on empty-body recovery", async () => {
+    const creds = {
+      providerId: "openai",
+      providerName: "OpenAI",
+      baseUrl: "https://api.openai.com/v1",
+      model: "gpt-4o-mini",
+      apiKey: "sk-testkey1234567890",
+      updatedAtIso: "2026-01-01T00:00:00Z",
+    };
+
+    const ocrMsgs = buildImageOcrMessages({
+      channelName: "bugs",
+      authorName: "Alice",
+      messageText: "Crash screenshot",
+      languageCode: "en",
+      visionImages: [
+        {
+          refId: 1,
+          authorName: "Alice",
+          kind: "image",
+          label: "crash.png",
+          dataUrl: "data:image/jpeg;base64,/9j/4AAQ",
+        },
+        {
+          refId: 1,
+          authorName: "Alice",
+          kind: "gif",
+          label: "reaction.gif",
+          dataUrl: "data:image/jpeg;base64,/9j/4AAQ",
+        },
+      ],
+    });
+    expect(String(ocrMsgs[0]?.content)).toContain("Prompt-Injection Firewall");
+    const ocrParts = ocrMsgs[1]?.content as Array<{
+      type: string;
+      image_url?: { detail?: string };
+    }>;
+    const imgDetails = ocrParts
+      .filter((p) => p.type === "image_url")
+      .map((p) => p.image_url?.detail);
+    expect(imgDetails).toEqual(["high", "low"]);
+
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { content: '{"overview":"ok","images":[]}' } }],
+            usage: { prompt_tokens: 30, completion_tokens: 12 },
+          }),
+          { status: 200 }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { content: "" }, finish_reason: "stop" }],
+          }),
+          { status: 200 }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { content: '{"overview":"recovered"}' } }],
+            usage: { prompt_tokens: 25, completion_tokens: 9 },
+          }),
+          { status: 200 }
+        )
+      );
+
+    const client = new UnifiedLLMClient({ requestTimeoutSeconds: 15 });
+    const okRes = await client.completeChat(creds, ocrMsgs, { jsonMode: true });
+    expect(okRes.visionFallback).toBe(false);
+
+    const recoveredRes = await client.completeChat(creds, ocrMsgs, {
+      jsonMode: true,
+    });
+    expect(recoveredRes.visionFallback).toBe(true);
+    expect(recoveredRes.content).toBe('{"overview":"recovered"}');
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 });

@@ -33,6 +33,7 @@ export interface DiscordAttachment {
   content_type?: string | null;
   url?: string;
   proxy_url?: string;
+  description?: string | null;
   width?: number | null;
   height?: number | null;
   size?: number;

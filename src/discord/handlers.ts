@@ -9,6 +9,7 @@ import {
 import { D1KeyVault } from "../security/vault";
 import { D1Store } from "../storage/d1-store";
 import { parseSinceDuration } from "./fetcher";
+import { extractMessageMediaCandidates } from "./media";
 import { DiscordRestClient } from "./rest";
 import {
   CALLBACK_TYPE,
@@ -46,6 +47,7 @@ export interface SummarySessionMeta {
   sinceMinutes?: number;
   afterMessageId?: string;
   focusQuery?: string;
+  imagesOnly?: boolean;
   scopeTag: string;
   isPrivate: boolean;
 }
@@ -224,6 +226,7 @@ async function enqueueSummarizeJob(params: {
   sinceMinutes?: number;
   afterMessageId?: string;
   focusQuery?: string;
+  imagesOnly?: boolean;
   scopeTag: string;
   isPrivate: boolean;
   bypassCache: boolean;
@@ -282,6 +285,7 @@ async function enqueueSummarizeJob(params: {
     sinceMinutes: params.sinceMinutes,
     afterMessageId: params.afterMessageId,
     focusQuery: params.focusQuery,
+    imagesOnly: params.imagesOnly,
     scopeTag: params.scopeTag,
     isPrivate: params.isPrivate,
     bypassCache: params.bypassCache,
@@ -562,6 +566,9 @@ async function handleSlashCommand(
     const rawCount = getOptionValue(interaction, "count");
     const rawFocus = String(getOptionValue(interaction, "focus") ?? "").trim();
     const isPrivate = Boolean(getOptionValue(interaction, "private") ?? false);
+    const imagesOnly = Boolean(
+      getOptionValue(interaction, "images_only") ?? false
+    );
 
     let count: number | undefined;
     let sinceMinutes: number | undefined;
@@ -599,6 +606,10 @@ async function handleSlashCommand(
       scopeTag = `count:${parsedCount}`;
     }
 
+    if (imagesOnly) {
+      scopeTag = `${scopeTag}:images`;
+    }
+
     return enqueueSummarizeJob({
       interaction,
       env,
@@ -610,6 +621,7 @@ async function handleSlashCommand(
       count,
       sinceMinutes,
       focusQuery: rawFocus || undefined,
+      imagesOnly: imagesOnly ? true : undefined,
       scopeTag,
       isPrivate,
       bypassCache: false,
@@ -635,6 +647,89 @@ async function handleSlashCommand(
       isPrivate: false,
       bypassCache: false,
     });
+  }
+
+  if (name === "Summarize images") {
+    const channelId = interaction.channel_id;
+    const targetMsgId = interaction.data?.target_id;
+    if (!channelId || !targetMsgId) {
+      return messageResponse({ content: t("guild_only"), ephemeral: true });
+    }
+
+    const status = await vault.getPublicStatus(guildId);
+    if (!status.configured) {
+      return messageResponse({ content: t("not_configured"), ephemeral: true });
+    }
+
+    if (!hasChannelHistoryPermission(interaction.app_permissions)) {
+      return messageResponse({
+        content: t("perm_no_channel_history"),
+        ephemeral: true,
+      });
+    }
+
+    // Zero-step fast pre-check when Discord resolved the target message in payload.
+    const resolvedMsg = interaction.data?.resolved?.messages?.[targetMsgId];
+    if (resolvedMsg && extractMessageMediaCandidates(resolvedMsg).length === 0) {
+      return messageResponse({ content: t("ocr_no_images"), ephemeral: true });
+    }
+
+    const caller = getCallerIdentity(interaction);
+    const waitSec = await store.checkCooldownRemaining(
+      guildId,
+      caller.id,
+      settings.userCooldownSeconds
+    );
+    if (waitSec > 0) {
+      return messageResponse({
+        content: t("cooldown_wait", { seconds: waitSec }),
+        ephemeral: true,
+      });
+    }
+
+    const jobId = `ocr-${crypto.randomUUID()}`;
+    const acquired = await store.tryAcquireGuildJob(
+      jobId,
+      guildId,
+      settings.maxConcurrentPerGuild,
+      300
+    );
+    if (!acquired) {
+      return messageResponse({ content: t("guild_busy"), ephemeral: true });
+    }
+
+    await store.touchCooldown(guildId, caller.id);
+
+    const workflowParams: SummarizeWorkflowParams = {
+      jobId,
+      guildId,
+      channelId,
+      channelName: interaction.channel?.name ?? "channel",
+      requesterId: caller.id,
+      requesterDisplay: caller.displayName,
+      applicationId: interaction.application_id,
+      interactionToken: interaction.token,
+      mode: "image_ocr",
+      targetMessageId: targetMsgId,
+      scopeTag: `ocr:${targetMsgId}`,
+      isPrivate: false,
+      bypassCache: true,
+    };
+
+    try {
+      await env.SUMMARIZE_WORKFLOW.create({
+        id: jobId,
+        params: workflowParams,
+      });
+    } catch {
+      await store.releaseGuildJob(jobId);
+      return messageResponse({
+        content: t("unexpected_command_error"),
+        ephemeral: true,
+      });
+    }
+
+    return deferResponse(false);
   }
 
   return messageResponse({
@@ -816,6 +911,7 @@ async function handleComponent(
         sinceMinutes: meta.sinceMinutes,
         afterMessageId: meta.afterMessageId,
         focusQuery: meta.focusQuery,
+        imagesOnly: meta.imagesOnly,
         scopeTag: meta.scopeTag,
         isPrivate: meta.isPrivate,
         bypassCache: true,

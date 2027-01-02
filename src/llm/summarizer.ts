@@ -18,6 +18,30 @@ export interface HighlightItem {
   readonly refId: number | null;
 }
 
+export interface ImageSummaryItem {
+  readonly label: string;
+  readonly sharedBy: string;
+  readonly summary: string;
+  readonly extractedText: string;
+  readonly refId: number | null;
+}
+
+export interface ImageOcrEntry {
+  readonly label: string;
+  readonly summary: string;
+  readonly extractedText: string;
+}
+
+export interface ImageOcrResult {
+  readonly overview: string;
+  readonly images: readonly ImageOcrEntry[];
+  readonly rawFallbackMarkdown: string | null;
+  readonly imagesAnalyzed: number;
+  readonly visionFallback: boolean;
+  readonly elapsedSeconds: number;
+  readonly modelUsed: string;
+}
+
 export interface SummaryResult {
   readonly overview: string;
   readonly topics: readonly TopicItem[];
@@ -25,6 +49,9 @@ export interface SummaryResult {
   readonly actionItems: readonly ActionItem[];
   readonly openQuestions: readonly string[];
   readonly highlights: readonly HighlightItem[];
+  readonly imageSummaries?: readonly ImageSummaryItem[];
+  readonly imagesAnalyzed?: number;
+  readonly visionFallback?: boolean;
   readonly rawFallbackMarkdown: string | null;
   readonly strategy: "single_pass" | "map_reduce";
   readonly chunksUsed: number;
@@ -138,6 +165,8 @@ export interface ParseSummaryMeta {
   keptRawMessages: number;
   totalRawMessages: number;
   modelUsed: string;
+  imagesAnalyzed?: number;
+  visionFallback?: boolean;
 }
 
 export function parseAndValidateSummary(
@@ -153,6 +182,9 @@ export function parseAndValidateSummary(
       actionItems: [],
       openQuestions: [],
       highlights: [],
+      imageSummaries: [],
+      imagesAnalyzed: meta.imagesAnalyzed ?? 0,
+      visionFallback: meta.visionFallback ?? false,
       rawFallbackMarkdown: neutralizeMentions(stripThinkTags(rawContent)).slice(
         0,
         3800
@@ -244,6 +276,25 @@ export function parseAndValidateSummary(
     }
   }
 
+  const imageSummaries: ImageSummaryItem[] = [];
+  if (Array.isArray(data.image_summaries)) {
+    for (const rawImg of data.image_summaries) {
+      if (!rawImg || typeof rawImg !== "object") continue;
+      const img = rawImg as Record<string, unknown>;
+      const label = cleanStr(img.label, 120);
+      const summary = cleanStr(img.summary, 350);
+      const extractedText = cleanStr(img.extracted_text, 400);
+      if (!summary && !extractedText) continue;
+      imageSummaries.push({
+        label: label || "Image",
+        sharedBy: cleanStr(img.shared_by, 80),
+        summary,
+        extractedText,
+        refId: cleanSingleRef(img.ref_id, meta.validRefIds),
+      });
+    }
+  }
+
   return {
     overview,
     topics: topics.slice(0, 10),
@@ -251,6 +302,9 @@ export function parseAndValidateSummary(
     actionItems: actionItems.slice(0, 10),
     openQuestions,
     highlights: highlights.slice(0, 8),
+    imageSummaries: imageSummaries.slice(0, 10),
+    imagesAnalyzed: meta.imagesAnalyzed ?? 0,
+    visionFallback: meta.visionFallback ?? false,
     rawFallbackMarkdown: null,
     strategy: meta.strategy,
     chunksUsed: meta.chunksUsed,
@@ -261,6 +315,65 @@ export function parseAndValidateSummary(
     wasTokenCapped: meta.wasTokenCapped,
     keptRawMessages: meta.keptRawMessages,
     totalRawMessages: meta.totalRawMessages,
+    modelUsed: meta.modelUsed,
+  };
+}
+
+export function parseAndValidateImageOcr(
+  rawContent: string,
+  meta: {
+    imagesAnalyzed: number;
+    visionFallback: boolean;
+    elapsedSeconds: number;
+    modelUsed: string;
+  }
+): ImageOcrResult {
+  const data = extractJsonObject(rawContent);
+  if (!data) {
+    return {
+      overview: "",
+      images: [],
+      rawFallbackMarkdown: neutralizeMentions(stripThinkTags(rawContent)).slice(
+        0,
+        3800
+      ),
+      imagesAnalyzed: meta.imagesAnalyzed,
+      visionFallback: meta.visionFallback,
+      elapsedSeconds: meta.elapsedSeconds,
+      modelUsed: meta.modelUsed,
+    };
+  }
+
+  const overview = cleanStr(data.overview, 400);
+  const images: ImageOcrEntry[] = [];
+  const rawList = Array.isArray(data.images)
+    ? data.images
+    : Array.isArray(data.image_summaries)
+      ? data.image_summaries
+      : [];
+
+  for (const rawItem of rawList) {
+    if (!rawItem || typeof rawItem !== "object") continue;
+    const item = rawItem as Record<string, unknown>;
+    const label = cleanStr(item.label, 120);
+    const summary = cleanStr(item.summary, 600);
+    const extractedText = cleanStr(item.extracted_text, 1500);
+    if (!summary && !extractedText) continue;
+    images.push({
+      label: label || `Image ${images.length + 1}`,
+      summary,
+      extractedText,
+    });
+    if (images.length >= 10) break;
+  }
+
+  return {
+    overview,
+    images,
+    rawFallbackMarkdown: null,
+    imagesAnalyzed: meta.imagesAnalyzed,
+    visionFallback: meta.visionFallback,
+    elapsedSeconds: meta.elapsedSeconds,
     modelUsed: meta.modelUsed,
   };
 }

@@ -1,3 +1,5 @@
+import type { DiscordMessage } from "./types";
+
 export interface MediaCandidate {
   readonly refId: number;
   readonly authorName: string;
@@ -27,10 +29,45 @@ const ALLOWED_IMAGE_MIME: ReadonlySet<string> = new Set([
   "image/webp",
 ]);
 
-export const MAX_SINGLE_IMAGE_BYTES = 350 * 1024; // 350 KB
+export const MAX_SINGLE_IMAGE_BYTES = 512 * 1024; // 512 KB
 export const MAX_TOTAL_IMAGE_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const MAX_HIGH_RES_TOTAL_IMAGE_BYTES = Math.floor(2.5 * 1024 * 1024); // 2.5 MiB
 export const FETCH_BATCH_CONCURRENCY = 4; // Stay under Workers 6-connection limit
 const FETCH_TIMEOUT_MS = 6_000;
+
+export interface FetchVisionImagesOptions {
+  highRes?: boolean;
+}
+
+export function isStaticImageAttachment(
+  filename: string,
+  contentType: string
+): boolean {
+  if (
+    contentType === "image/png" ||
+    contentType === "image/jpeg" ||
+    contentType === "image/webp"
+  ) {
+    return true;
+  }
+  return /\.(png|jpg|jpeg|webp)$/i.test(filename);
+}
+
+export function isGifAttachment(
+  filename: string,
+  contentType: string
+): boolean {
+  return contentType === "image/gif" || /\.gif$/i.test(filename);
+}
+
+export function isVideoAttachment(
+  filename: string,
+  contentType: string
+): boolean {
+  return (
+    contentType.startsWith("video/") || /\.(mp4|mov|webm)$/i.test(filename)
+  );
+}
 
 function cleanSlugText(raw: string): string | null {
   const spaced = raw
@@ -91,17 +128,104 @@ export function isAllowedDiscordMediaUrl(rawUrl: string): boolean {
 
 export function buildResizedMediaUrl(
   proxyUrl: string,
-  kind: "image" | "gif"
+  kind: "image" | "gif",
+  sizeOverride?: number
 ): string {
   const parsed = new URL(proxyUrl);
   if (parsed.hostname.toLowerCase() === "media.discordapp.net") {
-    const size = kind === "gif" ? "384" : "512";
+    const resolvedSize =
+      sizeOverride !== undefined &&
+      Number.isFinite(sizeOverride) &&
+      sizeOverride > 0
+        ? Math.trunc(sizeOverride)
+        : kind === "gif"
+          ? 384
+          : 512;
+    const size = String(resolvedSize);
     // Use searchParams.set to preserve Discord signed ex/is/hm query parameters.
     parsed.searchParams.set("width", size);
     parsed.searchParams.set("height", size);
     parsed.searchParams.set("format", "jpeg");
   }
   return parsed.toString();
+}
+
+export function extractMessageMediaCandidates(
+  msg: DiscordMessage
+): Array<Pick<MediaCandidate, "kind" | "label" | "proxyUrl">> {
+  const out: Array<Pick<MediaCandidate, "kind" | "label" | "proxyUrl">> = [];
+
+  for (const att of msg.attachments ?? []) {
+    const filename = att.filename || "file";
+    const ctype = (att.content_type ?? "").toLowerCase();
+    if (isVideoAttachment(filename, ctype)) continue;
+
+    const candidateUrl = att.proxy_url || att.url || "";
+    if (!isAllowedDiscordMediaUrl(candidateUrl)) continue;
+
+    const alt = (att.description ?? "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 60);
+    const baseName = filename.slice(0, 48);
+    const label = alt ? `${baseName} (${alt})` : baseName;
+
+    if (isStaticImageAttachment(filename, ctype)) {
+      out.push({ kind: "image", label, proxyUrl: candidateUrl });
+    } else if (isGifAttachment(filename, ctype)) {
+      out.push({ kind: "gif", label, proxyUrl: candidateUrl });
+    }
+  }
+
+  for (const embed of msg.embeds ?? []) {
+    const embedType = (embed.type ?? "").toLowerCase();
+    if (embedType === "video") continue;
+
+    if (embedType === "gifv") {
+      const thumbUrl = embed.thumbnail?.proxy_url || "";
+      if (isAllowedDiscordMediaUrl(thumbUrl)) {
+        const slug = embed.url ? extractGifSlug(embed.url) : null;
+        out.push({
+          kind: "gif",
+          label: slug ?? "gif",
+          proxyUrl: thumbUrl,
+        });
+      }
+      continue;
+    }
+
+    if (embedType === "image") {
+      const imgUrl = embed.image?.proxy_url || embed.thumbnail?.proxy_url || "";
+      if (isAllowedDiscordMediaUrl(imgUrl)) {
+        const title = (embed.title ?? "").replace(/\s+/g, " ").trim();
+        out.push({
+          kind: "image",
+          label: title ? title.slice(0, 60) : "image",
+          proxyUrl: imgUrl,
+        });
+      }
+      continue;
+    }
+
+    if (
+      embedType === "rich" ||
+      embedType === "article" ||
+      embedType === "link" ||
+      embedType === ""
+    ) {
+      const richImgUrl = embed.image?.proxy_url || "";
+      if (isAllowedDiscordMediaUrl(richImgUrl)) {
+        const title = (embed.title ?? "").replace(/\s+/g, " ").trim();
+        out.push({
+          kind: "image",
+          label: title ? title.slice(0, 60) : "embed image",
+          proxyUrl: richImgUrl,
+        });
+      }
+    }
+  }
+
+  return out;
 }
 
 function dedupeKey(rawUrl: string): string {
@@ -157,15 +281,36 @@ function encodeBase64(bytes: Uint8Array): string {
 }
 
 async function downloadOneMedia(
-  candidate: MediaCandidate
+  candidate: MediaCandidate,
+  highRes: boolean
 ): Promise<{ candidate: MediaCandidate; dataUrl: string; byteLength: number } | null> {
-  const resizedUrl = buildResizedMediaUrl(candidate.proxyUrl, candidate.kind);
-  const urlsToTry =
-    resizedUrl !== candidate.proxyUrl
-      ? [resizedUrl, candidate.proxyUrl]
-      : [candidate.proxyUrl];
+  const rawUrls =
+    candidate.kind === "image"
+      ? highRes
+        ? [
+            buildResizedMediaUrl(candidate.proxyUrl, "image", 1024),
+            buildResizedMediaUrl(candidate.proxyUrl, "image", 512),
+            candidate.proxyUrl,
+          ]
+        : [
+            buildResizedMediaUrl(candidate.proxyUrl, "image", 512),
+            candidate.proxyUrl,
+          ]
+      : [
+          buildResizedMediaUrl(candidate.proxyUrl, "gif"),
+          candidate.proxyUrl,
+        ];
 
-  for (const url of urlsToTry) {
+  const urlsToTry: string[] = [];
+  for (const url of rawUrls) {
+    if (!urlsToTry.includes(url)) {
+      urlsToTry.push(url);
+    }
+  }
+
+  for (let i = 0; i < urlsToTry.length; i += 1) {
+    const url = urlsToTry[i]!;
+    const nextUrl = urlsToTry[i + 1];
     try {
       const response = await fetch(url, {
         method: "GET",
@@ -182,17 +327,23 @@ async function downloadOneMedia(
         return null;
       }
 
+      const skipIfNextIsRaw = (): boolean =>
+        nextUrl === candidate.proxyUrl && url !== candidate.proxyUrl;
+
       const contentLen = Number.parseInt(
         response.headers.get("content-length") ?? "0",
         10
       );
       if (Number.isFinite(contentLen) && contentLen > MAX_SINGLE_IMAGE_BYTES) {
-        return null;
+        // Never waste an extra subrequest fetching the even-larger original file.
+        if (skipIfNextIsRaw()) return null;
+        continue;
       }
 
       const buffer = await response.arrayBuffer();
       if (buffer.byteLength === 0 || buffer.byteLength > MAX_SINGLE_IMAGE_BYTES) {
-        return null;
+        if (skipIfNextIsRaw()) return null;
+        continue;
       }
 
       const bytes = new Uint8Array(buffer);
@@ -210,8 +361,13 @@ async function downloadOneMedia(
 
 export async function fetchVisionImages(
   candidates: readonly MediaCandidate[],
-  maxImages: number
+  maxImages: number,
+  options: FetchVisionImagesOptions = {}
 ): Promise<VisionImageInput[]> {
+  const highRes = options.highRes ?? false;
+  const maxTotalBytes = highRes
+    ? MAX_HIGH_RES_TOTAL_IMAGE_BYTES
+    : MAX_TOTAL_IMAGE_BYTES;
   const selected = selectMediaCandidates(candidates, maxImages);
   if (selected.length === 0) return [];
 
@@ -223,7 +379,9 @@ export async function fetchVisionImages(
 
   for (let i = 0; i < selected.length; i += FETCH_BATCH_CONCURRENCY) {
     const batch = selected.slice(i, i + FETCH_BATCH_CONCURRENCY);
-    const settled = await Promise.all(batch.map((c) => downloadOneMedia(c)));
+    const settled = await Promise.all(
+      batch.map((c) => downloadOneMedia(c, highRes))
+    );
     for (const item of settled) {
       if (item) downloaded.push(item);
     }
@@ -234,7 +392,7 @@ export async function fetchVisionImages(
   let totalBytes = 0;
   for (let i = downloaded.length - 1; i >= 0; i -= 1) {
     const item = downloaded[i]!;
-    if (totalBytes + item.byteLength > MAX_TOTAL_IMAGE_BYTES) continue;
+    if (totalBytes + item.byteLength > maxTotalBytes) continue;
     totalBytes += item.byteLength;
     kept.push(item);
   }

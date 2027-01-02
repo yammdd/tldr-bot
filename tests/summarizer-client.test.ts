@@ -4,7 +4,10 @@ import {
   filterAndRankChatModels,
   UnifiedLLMClient,
 } from "../src/llm/client";
-import { parseAndValidateSummary } from "../src/llm/summarizer";
+import {
+  parseAndValidateImageOcr,
+  parseAndValidateSummary,
+} from "../src/llm/summarizer";
 
 describe("parseAndValidateSummary", () => {
   it("strips <think> blocks, extracts fenced JSON, validates ref_ids, and neutralizes mass pings", () => {
@@ -46,6 +49,177 @@ describe("parseAndValidateSummary", () => {
     expect(result.topics[0]?.summary).toContain("@\u200bhere");
     expect(result.topics[0]?.refIds).toEqual([1, 2]);
     expect(result.highlights[0]?.refId).toBeNull();
+  });
+
+  it("validates imageSummaries ref_ids, neutralizes mentions, caps entries, and preserves vision metadata", () => {
+    const raw = JSON.stringify({
+      overview: "Shared screenshots",
+      topics: [],
+      decisions: [],
+      action_items: [],
+      open_questions: [],
+      highlights: [],
+      image_summaries: [
+        {
+          label: "Error @everyone",
+          shared_by: "Alice @here",
+          summary: "Shows crash @everyone in prod",
+          extracted_text: "Error 500 notify @here",
+          ref_id: "#2",
+        },
+        {
+          label: "",
+          shared_by: "Bob",
+          summary: "Diagram with bad ref",
+          extracted_text: "",
+          ref_id: 999,
+        },
+        {
+          label: "Empty entry",
+          shared_by: "Carol",
+          summary: "   ",
+          extracted_text: "",
+          ref_id: 1,
+        },
+      ],
+    });
+
+    const result = parseAndValidateSummary(raw, {
+      validRefIds: new Set([1, 2]),
+      strategy: "single_pass",
+      chunksUsed: 1,
+      inputTokensEstimated: 120,
+      apiPromptTokens: 100,
+      apiCompletionTokens: 60,
+      elapsedSeconds: 0.9,
+      wasTokenCapped: false,
+      keptRawMessages: 2,
+      totalRawMessages: 2,
+      modelUsed: "gpt-4o-mini",
+      imagesAnalyzed: 2,
+      visionFallback: false,
+    });
+
+    expect(result.imagesAnalyzed).toBe(2);
+    expect(result.visionFallback).toBe(false);
+    expect(result.imageSummaries).toHaveLength(2);
+    expect(result.imageSummaries?.[0]).toEqual({
+      label: "Error @\u200beveryone",
+      sharedBy: "Alice @\u200bhere",
+      summary: "Shows crash @\u200beveryone in prod",
+      extractedText: "Error 500 notify @\u200bhere",
+      refId: 2,
+    });
+    expect(result.imageSummaries?.[1]).toEqual({
+      label: "Image",
+      sharedBy: "Bob",
+      summary: "Diagram with bad ref",
+      extractedText: "",
+      refId: null,
+    });
+
+    const fallback = parseAndValidateSummary("not valid json @everyone", {
+      validRefIds: new Set([1]),
+      strategy: "single_pass",
+      chunksUsed: 1,
+      inputTokensEstimated: 50,
+      apiPromptTokens: 40,
+      apiCompletionTokens: 10,
+      elapsedSeconds: 0.4,
+      wasTokenCapped: false,
+      keptRawMessages: 1,
+      totalRawMessages: 1,
+      modelUsed: "deepseek-chat",
+      imagesAnalyzed: 1,
+      visionFallback: true,
+    });
+    expect(fallback.imageSummaries).toEqual([]);
+    expect(fallback.imagesAnalyzed).toBe(1);
+    expect(fallback.visionFallback).toBe(true);
+    expect(fallback.rawFallbackMarkdown).toContain("@\u200beveryone");
+  });
+});
+
+describe("parseAndValidateImageOcr", () => {
+  it("parses fenced OCR JSON, neutralizes mentions, supports fallback keys, and handles non-JSON", () => {
+    const raw = `<think>checking text</think>
+\`\`\`json
+{
+  "overview": "Build failure screenshot for @everyone",
+  "images": [
+    {
+      "label": "build.png",
+      "summary": "CI job failed on @here step",
+      "extracted_text": "ERR_MODULE_NOT_FOUND @everyone"
+    },
+    {
+      "label": "",
+      "summary": "",
+      "extracted_text": "PORT=8787"
+    },
+    {
+      "label": "Blank",
+      "summary": "",
+      "extracted_text": "   "
+    }
+  ]
+}
+\`\`\``;
+
+    const ocr = parseAndValidateImageOcr(raw, {
+      imagesAnalyzed: 2,
+      visionFallback: false,
+      elapsedSeconds: 1.4,
+      modelUsed: "gemini-2.5-flash",
+    });
+
+    expect(ocr.rawFallbackMarkdown).toBeNull();
+    expect(ocr.overview).toBe("Build failure screenshot for @\u200beveryone");
+    expect(ocr.images).toEqual([
+      {
+        label: "build.png",
+        summary: "CI job failed on @\u200bhere step",
+        extractedText: "ERR_MODULE_NOT_FOUND @\u200beveryone",
+      },
+      {
+        label: "Image 2",
+        summary: "",
+        extractedText: "PORT=8787",
+      },
+    ]);
+    expect(ocr.imagesAnalyzed).toBe(2);
+    expect(ocr.visionFallback).toBe(false);
+
+    const altKey = parseAndValidateImageOcr(
+      JSON.stringify({
+        overview: "Alt schema",
+        image_summaries: [
+          { label: "clip.png", summary: "Chart", extracted_text: "Q4: 99%" },
+        ],
+      }),
+      {
+        imagesAnalyzed: 1,
+        visionFallback: false,
+        elapsedSeconds: 0.5,
+        modelUsed: "gpt-4o-mini",
+      }
+    );
+    expect(altKey.images).toHaveLength(1);
+    expect(altKey.images[0]?.extractedText).toBe("Q4: 99%");
+
+    const rawFallback = parseAndValidateImageOcr(
+      "<think>hmm</think>Plain summary mentioning @here",
+      {
+        imagesAnalyzed: 1,
+        visionFallback: false,
+        elapsedSeconds: 0.6,
+        modelUsed: "gpt-4o-mini",
+      }
+    );
+    expect(rawFallback.images).toEqual([]);
+    expect(rawFallback.rawFallbackMarkdown).toBe(
+      "Plain summary mentioning @\u200bhere"
+    );
   });
 });
 

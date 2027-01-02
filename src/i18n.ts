@@ -138,7 +138,9 @@ export const UI_STRINGS: Readonly<Record<string, string>> = {
   help_usage_body:
     "- `/tldr count:500`: summarize the last 500 messages\n" +
     "- `/tldr since:6h`: summarize by timeframe (`30m`, `2h`, `24h`, `3d`, `today`)\n" +
+    "- `/tldr images_only:True`: summarize only shared images, screenshots, and OCR text\n" +
     "- Right-click any message > **Apps > TL;DR from here**: catch up from that exact message\n" +
+    "- Right-click any message > **Apps > Summarize images**: describe and OCR images on that message\n" +
     "- Summaries are visible to everyone by default; set `private:True` to keep one private",
   help_footer: "Write-Only | Chat messages are never stored on disk",
   unexpected_command_error:
@@ -156,11 +158,24 @@ export const UI_STRINGS: Readonly<Record<string, string>> = {
   summary_decisions_header: "Decisions & action items",
   summary_open_header: "Open questions",
   summary_highlights_header: "Links & files",
+  summary_images_header: "Images & screenshots",
   summary_mentions_header: "Mentions of you",
   summary_jump_link: "jump",
   summary_jump_full: "jump",
   summary_capped_note:
     "Note: capped to the most recent {used:,}/{fetched:,} messages to maintain accuracy.",
+  summary_vision_fallback_note:
+    "Note: the active model ({model}) does not accept image input, so attached images were skipped.",
+  summary_no_images_found:
+    "No supported images or screenshots were found in the selected range",
+  ocr_title: "Image Summary | #{channel}",
+  ocr_no_images:
+    "That message has no supported static images or GIFs to summarize",
+  ocr_vision_unsupported:
+    "The active model (`{model}`) does not support image input. Switch to a vision-capable model via `/model` to summarize images.",
+  ocr_text_label: "Text",
+  ocr_footer:
+    "Requested by {requester} | {images} image(s) | {elapsed:.1f}s | {model}",
   summary_cache_badge: " | cache",
   summary_footer:
     "Only visible to you | {fetched} -> {lines} | {tokens:,} tok | {elapsed:.1f}s | {model}{cache_badge}",
