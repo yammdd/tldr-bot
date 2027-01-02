@@ -26,7 +26,7 @@ describe("UI copy hygiene", () => {
       const texts = [
         cmd.name,
         cmd.description ?? "",
-        ...(cmd.options ?? []).map((o) => o.description),
+        ...(cmd.options ?? []).map((o) => String(o.description ?? "")),
       ];
       for (const text of texts) {
         expect(text).not.toContain("!");
