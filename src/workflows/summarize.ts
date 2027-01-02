@@ -31,6 +31,7 @@ import {
   extractMessageMediaCandidates,
   fetchVisionImages,
   selectMediaCandidates,
+  type ExtractedMediaCandidate,
   type MediaCandidate,
 } from "../discord/media";
 import {
@@ -128,9 +129,7 @@ function makeSessionId(): string {
 export interface ExtractedSingleMessage {
   readonly text: string;
   readonly hasText: boolean;
-  readonly mediaCandidates: Array<
-    Pick<MediaCandidate, "kind" | "label" | "proxyUrl">
-  >;
+  readonly mediaCandidates: ExtractedMediaCandidate[];
 }
 
 function mediaDedupeKey(rawUrl: string): string {
@@ -179,9 +178,7 @@ export function extractSingleMessageContent(
       .trim();
 
   const textParts: string[] = [];
-  const mediaCandidates: Array<
-    Pick<MediaCandidate, "kind" | "label" | "proxyUrl">
-  > = [];
+  const mediaCandidates: ExtractedMediaCandidate[] = [];
   const seenMedia = new Set<string>();
   let hasText = false;
 
@@ -503,11 +500,9 @@ export class SummarizeWorkflow extends WorkflowEntrypoint<
 
             const candidates: MediaCandidate[] = extracted.mediaCandidates.map(
               (item) => ({
+                ...item,
                 refId: 1,
                 authorName,
-                kind: item.kind,
-                label: item.label,
-                proxyUrl: item.proxyUrl,
               })
             );
             const visionImages =
@@ -518,7 +513,7 @@ export class SummarizeWorkflow extends WorkflowEntrypoint<
                 : [];
 
             if (!extracted.hasText && visionImages.length === 0) {
-              await safePatch(t("single_msg_empty"));
+              await safePatch(t("single_msg_media_failed"));
               return;
             }
 

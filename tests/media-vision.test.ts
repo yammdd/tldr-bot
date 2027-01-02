@@ -5,7 +5,10 @@ import {
   extractMessageMediaCandidates,
   fetchVisionImages,
   isAllowedDiscordMediaUrl,
+  isStaticImageAttachment,
+  MAX_HIGH_RES_SINGLE_IMAGE_BYTES,
   MAX_SINGLE_IMAGE_BYTES,
+  normalizeMime,
   selectMediaCandidates,
   type MediaCandidate,
 } from "../src/discord/media";
@@ -54,7 +57,7 @@ describe("media URL parsing and allowlist", () => {
     ).toBe(false);
   });
 
-  it("preserves signed query parameters while resizing media.discordapp.net URLs", () => {
+  it("preserves signed query parameters and aspect ratio with format=webp on media.discordapp.net URLs", () => {
     const signed =
       "https://media.discordapp.net/attachments/1/2/img.png?ex=67abc&is=67000&hm=deadbeef";
     const resized = new URL(buildResizedMediaUrl(signed, "image"));
@@ -62,16 +65,32 @@ describe("media URL parsing and allowlist", () => {
     expect(resized.searchParams.get("is")).toBe("67000");
     expect(resized.searchParams.get("hm")).toBe("deadbeef");
     expect(resized.searchParams.get("width")).toBe("512");
-    expect(resized.searchParams.get("height")).toBe("512");
-    expect(resized.searchParams.get("format")).toBe("jpeg");
+    expect(resized.searchParams.get("height")).toBeNull();
+    expect(resized.searchParams.get("format")).toBe("webp");
 
     const resized1024 = new URL(buildResizedMediaUrl(signed, "image", 1024));
     expect(resized1024.searchParams.get("width")).toBe("1024");
-    expect(resized1024.searchParams.get("height")).toBe("1024");
-    expect(resized1024.searchParams.get("format")).toBe("jpeg");
+    expect(resized1024.searchParams.get("height")).toBeNull();
+    expect(resized1024.searchParams.get("format")).toBe("webp");
+
+    const nativePortrait = new URL(
+      buildResizedMediaUrl(signed, "image", 1024, { width: 412, height: 1024 })
+    );
+    expect(nativePortrait.searchParams.get("width")).toBe("412");
+    expect(nativePortrait.searchParams.get("height")).toBe("1024");
+    expect(nativePortrait.searchParams.get("format")).toBe("webp");
+
+    const scaledPortrait = new URL(
+      buildResizedMediaUrl(signed, "image", 1024, { width: 1600, height: 3200 })
+    );
+    expect(scaledPortrait.searchParams.get("width")).toBe("512");
+    expect(scaledPortrait.searchParams.get("height")).toBe("1024");
+    expect(scaledPortrait.searchParams.get("format")).toBe("webp");
 
     const gifResized = new URL(buildResizedMediaUrl(signed, "gif"));
     expect(gifResized.searchParams.get("width")).toBe("384");
+    expect(gifResized.searchParams.get("height")).toBeNull();
+    expect(gifResized.searchParams.get("format")).toBe("webp");
 
     const cdnUrl = "https://cdn.discordapp.com/attachments/1/2/img.png?ex=1";
     expect(buildResizedMediaUrl(cdnUrl, "image")).toBe(cdnUrl);
@@ -116,8 +135,9 @@ describe("selectMediaCandidates and fetchVisionImages", () => {
   });
 
   it("uses 512px directly for standard mode and tiers 1024px -> 512px without raw-oversize waste in highRes mode", async () => {
-    const tinyJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
-    const bigBytes = new Uint8Array(MAX_SINGLE_IMAGE_BYTES + 10);
+    const tinyWebp = new Uint8Array([0x52, 0x49, 0x46, 0x46]);
+    const bigBytes = new Uint8Array(MAX_HIGH_RES_SINGLE_IMAGE_BYTES + 10);
+    const stdBigBytes = new Uint8Array(MAX_SINGLE_IMAGE_BYTES + 10);
     const requestedUrls: string[] = [];
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
@@ -127,24 +147,30 @@ describe("selectMediaCandidates and fetchVisionImages", () => {
         return new Response("not found", { status: 404 });
       }
       if (url.includes("http-fail.png")) {
-        return new Response(tinyJpeg, {
+        return new Response(tinyWebp, {
           status: 200,
-          headers: { "content-type": "image/jpeg" },
+          headers: { "content-type": "image/webp" },
         });
       }
       if (url.includes("downscale.png") && url.includes("width=1024")) {
         return new Response("oversized", {
           status: 200,
           headers: {
-            "content-type": "image/jpeg",
-            "content-length": String(MAX_SINGLE_IMAGE_BYTES + 2048),
+            "content-type": "image/webp",
+            "content-length": String(MAX_HIGH_RES_SINGLE_IMAGE_BYTES + 2048),
           },
         });
       }
       if (url.includes("downscale.png") && url.includes("width=512")) {
-        return new Response(tinyJpeg, {
+        return new Response(tinyWebp, {
           status: 200,
-          headers: { "content-type": "image/jpeg" },
+          headers: { "content-type": "image/webp" },
+        });
+      }
+      if (url.includes("std-huge.png")) {
+        return new Response(stdBigBytes, {
+          status: 200,
+          headers: { "content-type": "image/png" },
         });
       }
       if (url.includes("huge-both.png")) {
@@ -154,9 +180,9 @@ describe("selectMediaCandidates and fetchVisionImages", () => {
         });
       }
       if (url.includes("std.png")) {
-        return new Response(tinyJpeg, {
+        return new Response(tinyWebp, {
           status: 200,
-          headers: { "content-type": "image/jpeg" },
+          headers: { "content-type": "image/webp" },
         });
       }
       if (url.includes("html.png")) {
@@ -165,10 +191,13 @@ describe("selectMediaCandidates and fetchVisionImages", () => {
           headers: { "content-type": "text/html" },
         });
       }
+      if (url.includes("missing-404.png")) {
+        return new Response("gone", { status: 404 });
+      }
       throw new Error("network boom");
     });
 
-    // Standard mode: 512px directly (no 1024px request)
+    // Standard mode: 512px webp directly (no 1024px request, no raw-oversize waste, no URL fallback on oversize)
     const stdResult = await fetchVisionImages(
       [
         {
@@ -178,6 +207,13 @@ describe("selectMediaCandidates and fetchVisionImages", () => {
           label: "std.png",
           proxyUrl: "https://media.discordapp.net/std.png?ex=1",
         },
+        {
+          refId: 2,
+          authorName: "Bob",
+          kind: "image",
+          label: "std-huge.png",
+          proxyUrl: "https://media.discordapp.net/attachments/1/2/std-huge.png?ex=1",
+        },
       ],
       10
     );
@@ -185,8 +221,11 @@ describe("selectMediaCandidates and fetchVisionImages", () => {
     const stdCalls = requestedUrls.filter((u) => u.includes("std.png"));
     expect(stdCalls).toHaveLength(1);
     expect(stdCalls[0]).toContain("width=512");
+    expect(stdCalls[0]).toContain("format=webp");
+    const stdHugeCalls = requestedUrls.filter((u) => u.includes("std-huge.png"));
+    expect(stdHugeCalls).toHaveLength(1);
 
-    // High-res mode: 1024px -> 512px -> raw only on HTTP errors (never on oversize)
+    // High-res mode: 1024px -> 512px -> raw only on HTTP errors; oversize falls back to signed CDN URL without raw subrequest
     const highResResult = await fetchVisionImages(
       [
         {
@@ -215,24 +254,27 @@ describe("selectMediaCandidates and fetchVisionImages", () => {
           authorName: "Carol",
           kind: "image",
           label: "huge-both.png",
-          proxyUrl: "https://media.discordapp.net/huge-both.png?ex=1",
+          proxyUrl: "https://media.discordapp.net/attachments/1/2/huge-both.png?ex=1",
         },
         {
           refId: 5,
           authorName: "Dave",
           kind: "image",
-          label: "broken.png",
-          proxyUrl: "https://media.discordapp.net/broken.png?ex=1",
+          label: "missing-404.png",
+          proxyUrl: "https://media.discordapp.net/attachments/1/2/missing-404.png?ex=1",
         },
       ],
       10,
       { highRes: true }
     );
 
-    expect(highResResult).toHaveLength(2);
-    expect(highResResult.map((r) => r.refId)).toEqual([1, 2]);
-    expect(highResResult[0]?.dataUrl.startsWith("data:image/jpeg;base64,")).toBe(true);
-    expect(highResResult[1]?.dataUrl.startsWith("data:image/jpeg;base64,")).toBe(true);
+    expect(highResResult).toHaveLength(3);
+    expect(highResResult.map((r) => r.refId)).toEqual([1, 2, 4]);
+    expect(highResResult[0]?.dataUrl.startsWith("data:image/webp;base64,")).toBe(true);
+    expect(highResResult[1]?.dataUrl.startsWith("data:image/webp;base64,")).toBe(true);
+    expect(highResResult[2]?.dataUrl).toBe(
+      "https://cdn.discordapp.com/attachments/1/2/huge-both.png?ex=1"
+    );
 
     const httpFailCalls = requestedUrls.filter((u) => u.includes("http-fail.png"));
     expect(httpFailCalls).toHaveLength(3);
@@ -252,6 +294,121 @@ describe("selectMediaCandidates and fetchVisionImages", () => {
     expect(hugeBothCalls).toHaveLength(2);
     expect(hugeBothCalls[0]).toContain("width=1024");
     expect(hugeBothCalls[1]).toContain("width=512");
+  });
+
+  it("follows allowlisted redirects safely, blocks external redirects, and falls back to signed CDN URL on 403", async () => {
+    const tinyJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
+    const requestedUrls: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+
+      if (url.includes("redir-ok.png") && url.includes("media.discordapp.net")) {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location:
+              "https://cdn.discordapp.com/attachments/1/2/redir-ok.png?ex=1",
+          },
+        });
+      }
+      if (url.includes("redir-ok.png") && url.includes("cdn.discordapp.com")) {
+        return new Response(tinyJpeg, {
+          status: 200,
+          headers: { "content-type": "image/jpeg; charset=utf-8" },
+        });
+      }
+      if (url.includes("redir-evil.png")) {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://evil.example.com/steal.png" },
+        });
+      }
+      if (url.includes("blocked-403.png") || url.includes("blocked-gif.gif")) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      if (url.includes("gone-404.png")) {
+        return new Response("Not Found", { status: 404 });
+      }
+      if (url.includes("bad-mime.png")) {
+        return new Response("<html>nope</html>", {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        });
+      }
+      return new Response("unexpected", { status: 500 });
+    });
+
+    const result = await fetchVisionImages(
+      [
+        {
+          refId: 1,
+          authorName: "Alice",
+          kind: "image",
+          label: "redir-ok.png",
+          proxyUrl:
+            "https://media.discordapp.net/attachments/1/2/redir-ok.png?ex=1",
+        },
+        {
+          refId: 2,
+          authorName: "Bob",
+          kind: "image",
+          label: "redir-evil.png",
+          proxyUrl:
+            "https://media.discordapp.net/attachments/1/2/redir-evil.png?ex=1",
+        },
+        {
+          refId: 3,
+          authorName: "Carol",
+          kind: "image",
+          label: "blocked-403.png",
+          proxyUrl:
+            "https://media.discordapp.net/attachments/1/2/blocked-403.png?ex=1&hm=abc",
+          rawUrl:
+            "https://cdn.discordapp.com/attachments/1/2/blocked-403.png?ex=1&hm=abc",
+          width: 412,
+          height: 1024,
+          size: 185307,
+        },
+        {
+          refId: 4,
+          authorName: "Dave",
+          kind: "gif",
+          label: "blocked-gif.gif",
+          proxyUrl:
+            "https://media.discordapp.net/attachments/1/2/blocked-gif.gif?ex=1",
+        },
+        {
+          refId: 5,
+          authorName: "Eve",
+          kind: "image",
+          label: "gone-404.png",
+          proxyUrl:
+            "https://media.discordapp.net/attachments/1/2/gone-404.png?ex=1",
+        },
+        {
+          refId: 6,
+          authorName: "Frank",
+          kind: "image",
+          label: "bad-mime.png",
+          proxyUrl:
+            "https://media.discordapp.net/attachments/1/2/bad-mime.png?ex=1",
+        },
+      ],
+      10,
+      { highRes: true }
+    );
+
+    expect(result.map((r) => r.refId)).toEqual([1, 3, 4]);
+    expect(result[0]?.dataUrl.startsWith("data:image/jpeg;base64,")).toBe(true);
+    expect(result[1]?.dataUrl).toBe(
+      "https://cdn.discordapp.com/attachments/1/2/blocked-403.png?ex=1&hm=abc"
+    );
+    expect(result[2]?.dataUrl).toBe(
+      "https://media.discordapp.net/attachments/1/2/blocked-gif.gif?ex=1&width=384&format=webp"
+    );
+    expect(requestedUrls.some((u) => u.includes("evil.example.com"))).toBe(false);
   });
 });
 
@@ -410,6 +567,58 @@ describe("preprocessor media enrichment (skip videos)", () => {
       "[img: stacktrace.png - alt: TypeError at line 42 in worker.ts]"
     );
     expect(conv.mediaCandidates).toHaveLength(3);
+  });
+
+  it("normalizes MIME types, supports .jfif, preserves att.url/dims/size, and falls back to embed thumbnails", () => {
+    expect(normalizeMime("image/jpeg; charset=utf-8")).toBe("image/jpeg");
+    expect(normalizeMime("image/jpg")).toBe("image/jpeg");
+    expect(isStaticImageAttachment("scan.jfif", "")).toBe(true);
+    expect(isStaticImageAttachment("scan.bin", "image/jpg; charset=utf-8")).toBe(
+      true
+    );
+
+    const extracted = extractMessageMediaCandidates({
+      id: "301",
+      attachments: [
+        {
+          filename: "long-shot.jfif",
+          content_type: "image/jpeg; charset=utf-8",
+          proxy_url:
+            "https://media.discordapp.net/attachments/1/2/long-shot.jfif?ex=1",
+          url: "https://cdn.discordapp.com/attachments/1/2/long-shot.jfif?ex=1",
+          width: 412,
+          height: 1024,
+          size: 185307,
+        },
+      ],
+      embeds: [
+        {
+          type: "link",
+          title: "Preview Card",
+          thumbnail: {
+            proxy_url:
+              "https://images-ext-1.discordapp.net/external/card/thumb.webp",
+          },
+        },
+      ],
+    });
+
+    expect(extracted).toHaveLength(2);
+    expect(extracted[0]).toEqual({
+      kind: "image",
+      label: "long-shot.jfif",
+      proxyUrl:
+        "https://media.discordapp.net/attachments/1/2/long-shot.jfif?ex=1",
+      rawUrl: "https://cdn.discordapp.com/attachments/1/2/long-shot.jfif?ex=1",
+      width: 412,
+      height: 1024,
+      size: 185307,
+    });
+    expect(extracted[1]).toEqual({
+      kind: "image",
+      label: "Preview Card",
+      proxyUrl: "https://images-ext-1.discordapp.net/external/card/thumb.webp",
+    });
   });
 });
 
@@ -590,5 +799,71 @@ describe("UnifiedLLMClient multimodal auto-fallback", () => {
     expect(recoveredRes.visionFallback).toBe(true);
     expect(recoveredRes.content).toBe('{"overview":"recovered"}');
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps image_url intact when HTTP 400 only rejects response_format", async () => {
+    const sentBodies: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<
+        string,
+        unknown
+      >;
+      sentBodies.push(body);
+      if (sentBodies.length === 1) {
+        return new Response(
+          JSON.stringify({
+            error: { message: "response_format json_object is not supported" },
+          }),
+          { status: 400 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: '{"overview":"kept vision"}' } }],
+          usage: { prompt_tokens: 40, completion_tokens: 15 },
+        }),
+        { status: 200 }
+      );
+    });
+
+    const msgMsgs = buildSingleMessageSummaryMessages({
+      channelName: "general",
+      authorName: "Alice",
+      messageText: "",
+      languageCode: "en",
+      visionImages: [
+        {
+          refId: 1,
+          authorName: "Alice",
+          kind: "image",
+          label: "long.jpg",
+          dataUrl: "https://cdn.discordapp.com/attachments/1/2/long.jpg?ex=1",
+        },
+      ],
+    });
+
+    const client = new UnifiedLLMClient({ requestTimeoutSeconds: 15 });
+    const res = await client.completeChat(
+      {
+        providerId: "custom",
+        providerName: "Custom",
+        baseUrl: "https://llm.example.com/v1",
+        model: "vision-model",
+        apiKey: "sk-customkey1234567890",
+        updatedAtIso: "2026-01-01T00:00:00Z",
+      },
+      msgMsgs,
+      { jsonMode: true }
+    );
+
+    expect(sentBodies).toHaveLength(2);
+    expect("response_format" in sentBodies[0]!).toBe(true);
+    expect("response_format" in sentBodies[1]!).toBe(false);
+    const secondUser = (
+      sentBodies[1]?.messages as Array<{ content: unknown }>
+    )[1];
+    expect(Array.isArray(secondUser?.content)).toBe(true);
+    expect(res.visionFallback).toBe(false);
+    expect(res.content).toBe('{"overview":"kept vision"}');
   });
 });

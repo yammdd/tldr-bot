@@ -495,11 +495,9 @@ export function preprocessMessages(
       });
       for (const m of item.media) {
         mediaCandidates.push({
+          ...m,
           refId: active.refId,
           authorName: item.authorName,
-          kind: m.kind,
-          label: m.label,
-          proxyUrl: m.proxyUrl,
         });
       }
     } else {
@@ -515,11 +513,9 @@ export function preprocessMessages(
       });
       for (const m of item.media) {
         mediaCandidates.push({
+          ...m,
           refId,
           authorName: item.authorName,
-          kind: m.kind,
-          label: m.label,
-          proxyUrl: m.proxyUrl,
         });
       }
       active = {

@@ -918,12 +918,15 @@ describe("Worker entrypoint & SummarizeWorkflow", () => {
     let scenario:
       | "not_found"
       | "video_only"
+      | "img_404"
+      | "tall_403_fallback"
       | "long_text"
       | "image_only_reject"
       | "mixed_fallback"
       | "mixed_happy" = "not_found";
     let currentEditedTimestamp: string | null = null;
     const longParagraph = "DETAILED_CLAUSE ".repeat(80); // > 1200 chars
+    const capturedImageUrls: string[] = [];
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
@@ -980,6 +983,43 @@ describe("Worker entrypoint & SummarizeWorkflow", () => {
             ],
           });
         }
+        if (scenario === "img_404") {
+          return Response.json({
+            id: targetMsgId,
+            channel_id: channelId,
+            author: { id: "7", username: "alice", global_name: "Alice" },
+            content: "",
+            attachments: [
+              {
+                filename: "missing.png",
+                content_type: "image/png",
+                proxy_url:
+                  "https://media.discordapp.net/attachments/1/2/missing.png?ex=1",
+                url: "https://cdn.discordapp.com/attachments/1/2/missing.png?ex=1",
+              },
+            ],
+          });
+        }
+        if (scenario === "tall_403_fallback") {
+          return Response.json({
+            id: targetMsgId,
+            channel_id: channelId,
+            author: { id: "7", username: "alice", global_name: "Alice" },
+            content: "",
+            attachments: [
+              {
+                filename: "tall-text.jpg",
+                content_type: "image/jpeg; charset=utf-8",
+                proxy_url:
+                  "https://media.discordapp.net/attachments/1/2/tall-text.jpg?ex=1&hm=xyz",
+                url: "https://cdn.discordapp.com/attachments/1/2/tall-text.jpg?ex=1&hm=xyz",
+                width: 412,
+                height: 1024,
+                size: 185307,
+              },
+            ],
+          });
+        }
         if (scenario === "image_only_reject") {
           return Response.json({
             id: targetMsgId,
@@ -1013,7 +1053,16 @@ describe("Worker entrypoint & SummarizeWorkflow", () => {
           ],
         });
       }
-      if (url.includes("media.discordapp.net")) {
+      if (
+        url.includes("media.discordapp.net") ||
+        url.includes("cdn.discordapp.com")
+      ) {
+        if (scenario === "img_404") {
+          return new Response("Not Found", { status: 404 });
+        }
+        if (scenario === "tall_403_fallback") {
+          return new Response("Forbidden", { status: 403 });
+        }
         return new Response(tinyJpeg, {
           status: 200,
           headers: { "content-type": "image/jpeg" },
@@ -1031,6 +1080,14 @@ describe("Worker entrypoint & SummarizeWorkflow", () => {
           capturedPrompts.push(
             (userContent[0] as { text?: string })?.text ?? ""
           );
+          for (const part of userContent as Array<{
+            type: string;
+            image_url?: { url?: string };
+          }>) {
+            if (part.type === "image_url" && part.image_url?.url) {
+              capturedImageUrls.push(part.image_url.url);
+            }
+          }
         }
         const hasMultimodal = (body.messages ?? []).some((m) =>
           Array.isArray(m.content)
@@ -1123,12 +1180,41 @@ describe("Worker entrypoint & SummarizeWorkflow", () => {
     );
     expect(llmCalls).toBe(0);
 
+    // 6b. Image-only attachment returning 404 reports single_msg_media_failed (not single_msg_empty)
+    scenario = "img_404";
+    await runMsgJob("msg-img-404", "tok-img-404", {
+      scopeTag: `msg:${targetMsgId}:img404`,
+      bypassCache: true,
+    });
+    expect(patches.get("tok-img-404")?.content).toContain(
+      "could not load them from Discord CDN"
+    );
+    expect(llmCalls).toBe(0);
+
+    // 6c. Tall 412x1024 attachment blocked with HTTP 403 falls back to signed cdn.discordapp.com URL
+    scenario = "tall_403_fallback";
+    await runMsgJob("msg-tall-403", "tok-tall-403", {
+      scopeTag: `msg:${targetMsgId}:tall403`,
+      bypassCache: true,
+    });
+    expect(llmCalls).toBe(1);
+    expect(capturedImageUrls[capturedImageUrls.length - 1]).toBe(
+      "https://cdn.discordapp.com/attachments/1/2/tall-text.jpg?ex=1&hm=xyz"
+    );
+    expect(patches.get("tok-tall-403")?.embeds?.[0]?.title).toBe(
+      "Message Summary | #general"
+    );
+    expect(patches.get("tok-tall-403")?.embeds?.[0]?.footer?.text).toContain(
+      "1 image(s) |"
+    );
+    llmCalls = 0;
+
     // 7. Long text + embed + forwarded snapshot preserves >800 chars, saves Regenerate session, hits cache, busts on edited_timestamp
     scenario = "long_text";
     currentEditedTimestamp = null;
     await runMsgJob("msg-long-1", "tok-long-1");
     expect(llmCalls).toBe(1);
-    const sentLongPrompt = capturedPrompts[0] ?? "";
+    const sentLongPrompt = capturedPrompts[capturedPrompts.length - 1] ?? "";
     expect(sentLongPrompt.length).toBeGreaterThan(1200);
     expect(sentLongPrompt).toContain("END_MARKER");
     expect(sentLongPrompt).toContain("Release Checklist");

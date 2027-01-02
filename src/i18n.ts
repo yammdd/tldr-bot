@@ -173,6 +173,8 @@ export const UI_STRINGS: Readonly<Record<string, string>> = {
     "Could not find that message in this channel. Make sure it has not been deleted and belongs to this channel.",
   single_msg_empty:
     "That message has no readable text or supported images to summarize",
+  single_msg_media_failed:
+    "Found image(s) on that message, but could not load them from Discord CDN. Try again or check if the attachment is still available.",
   single_msg_vision_unsupported:
     "The active model (`{model}`) does not support image input. Switch to a vision-capable model via `/model` to summarize image-only messages.",
   single_msg_title: "Message Summary | #{channel}",

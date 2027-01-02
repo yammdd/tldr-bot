@@ -379,14 +379,6 @@ export class UnifiedLLMClient {
         let changed = false;
 
         if (
-          Array.isArray(body.messages) &&
-          hasMultimodalContent(body.messages as ChatMessage[])
-        ) {
-          body.messages = stripMultimodalToText(body.messages as ChatMessage[]);
-          strippedMultimodal = true;
-          changed = true;
-        }
-        if (
           "response_format" in body &&
           (errText.includes("response_format") ||
             errText.includes("json_object") ||
@@ -406,6 +398,18 @@ export class UnifiedLLMClient {
         }
         if ("temperature" in body && errText.includes("temperature")) {
           delete body.temperature;
+          changed = true;
+        }
+        if (
+          Array.isArray(body.messages) &&
+          hasMultimodalContent(body.messages as ChatMessage[]) &&
+          (!changed ||
+            errText.includes("image") ||
+            errText.includes("vision") ||
+            errText.includes("multimodal"))
+        ) {
+          body.messages = stripMultimodalToText(body.messages as ChatMessage[]);
+          strippedMultimodal = true;
           changed = true;
         }
         if (!changed) throw err;
