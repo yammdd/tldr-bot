@@ -1,7 +1,7 @@
 import { t } from "../i18n";
 import type {
-  ImageOcrResult,
   ImageSummaryItem,
+  SingleMessageSummaryResult,
   SummaryResult,
 } from "../llm/summarizer";
 import type { PreprocessedConversation } from "./preprocessor";
@@ -415,12 +415,14 @@ export function buildSummaryComponents(
   return [{ type: 1, components: buttons }];
 }
 
-export interface BuildImageOcrEmbedOptions {
-  result: ImageOcrResult;
+export interface BuildSingleMessageEmbedOptions {
+  result: SingleMessageSummaryResult;
   channelName: string;
   authorName: string;
   messageJumpUrl: string;
   requesterDisplay: string;
+  publicShare?: boolean;
+  fromCache?: boolean;
 }
 
 function formatOcrFieldValue(
@@ -476,16 +478,29 @@ function formatOcrFieldValue(
     : `${fallback.slice(0, safeMax - 3).trimEnd()}...`;
 }
 
-export function buildImageOcrEmbed(
-  options: BuildImageOcrEmbedOptions
+export function buildSingleMessageEmbed(
+  options: BuildSingleMessageEmbedOptions
 ): DiscordEmbed {
-  const title = t("ocr_title", { channel: options.channelName }).slice(0, 250);
-  const footerText = t("ocr_footer", {
-    requester: options.requesterDisplay || "Member",
-    images: options.result.imagesAnalyzed,
-    elapsed: options.result.elapsedSeconds,
-    model: options.result.modelUsed,
-  }).slice(0, 2048);
+  const isPublic = options.publicShare !== false;
+  const title = t("single_msg_title", { channel: options.channelName }).slice(
+    0,
+    250
+  );
+  const mediaBadge =
+    options.result.imagesAnalyzed > 0
+      ? `${options.result.imagesAnalyzed} image(s) | `
+      : "";
+  const cacheBadge = options.fromCache ? t("summary_cache_badge") : "";
+  const footerText = t(
+    isPublic ? "single_msg_public_footer" : "single_msg_footer",
+    {
+      requester: options.requesterDisplay || "Member",
+      media_badge: mediaBadge,
+      elapsed: options.result.elapsedSeconds,
+      model: options.result.modelUsed,
+      cache_badge: cacheBadge,
+    }
+  ).slice(0, 2048);
 
   const authorDisplay = options.authorName.trim() || "Member";
   const jumpPart = options.messageJumpUrl
@@ -496,6 +511,11 @@ export function buildImageOcrEmbed(
   if (options.result.overview) {
     descParts.push(options.result.overview);
   }
+  if (options.result.visionFallback) {
+    descParts.push(
+      `*${t("summary_vision_fallback_note", { model: options.result.modelUsed })}*`
+    );
+  }
   if (options.result.rawFallbackMarkdown) {
     descParts.push(options.result.rawFallbackMarkdown.slice(0, 3200));
   }
@@ -503,8 +523,32 @@ export function buildImageOcrEmbed(
 
   const fields: DiscordEmbedField[] = [];
   let currentSize = title.length + description.length + footerText.length;
-  const totalImages = options.result.images.length;
 
+  const pushBulletSection = (header: string, items: readonly string[]): void => {
+    if (items.length === 0 || fields.length >= 25) return;
+    const remainingForSection = EMBED_TOTAL_LIMIT - currentSize - header.length;
+    if (remainingForSection < 40) return;
+    const blocks = chunkLinesForFields(
+      items.map((item) => `- ${item}`),
+      Math.min(FIELD_LIMIT, remainingForSection)
+    );
+    for (let i = 0; i < blocks.length; i += 1) {
+      if (fields.length >= 25) break;
+      const value = blocks[i]!;
+      const name = i === 0 ? header : "\u200b";
+      if (currentSize + name.length + value.length > EMBED_TOTAL_LIMIT) break;
+      fields.push({ name, value, inline: false });
+      currentSize += name.length + value.length;
+    }
+  };
+
+  pushBulletSection(t("single_msg_points_header"), options.result.keyPoints);
+  pushBulletSection(
+    t("single_msg_actions_header"),
+    options.result.actionItems
+  );
+
+  const totalImages = options.result.images.length;
   for (let idx = 0; idx < totalImages; idx += 1) {
     if (fields.length >= 25) break;
     const img = options.result.images[idx];
@@ -534,7 +578,7 @@ export function buildImageOcrEmbed(
   return {
     title,
     description,
-    color: COLOR_INK_SLATE,
+    color: isPublic ? COLOR_INK_SLATE : COLOR_TERRACOTTA,
     fields,
     footer: { text: footerText },
   };

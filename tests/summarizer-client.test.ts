@@ -5,7 +5,7 @@ import {
   UnifiedLLMClient,
 } from "../src/llm/client";
 import {
-  parseAndValidateImageOcr,
+  parseAndValidateSingleMessageSummary,
   parseAndValidateSummary,
 } from "../src/llm/summarizer";
 
@@ -140,12 +140,14 @@ describe("parseAndValidateSummary", () => {
   });
 });
 
-describe("parseAndValidateImageOcr", () => {
-  it("parses fenced OCR JSON, neutralizes mentions, supports fallback keys, and handles non-JSON", () => {
+describe("parseAndValidateSingleMessageSummary", () => {
+  it("parses fenced JSON with key_points, action_items, images, mention neutralization, fallback keys, and non-JSON", () => {
     const raw = `<think>checking text</think>
 \`\`\`json
 {
   "overview": "Build failure screenshot for @everyone",
+  "key_points": ["Notify <@&123456789012345678>", "CI step exited with code 1"],
+  "action_items": ["Pin missing module for @here"],
   "images": [
     {
       "label": "build.png",
@@ -166,16 +168,21 @@ describe("parseAndValidateImageOcr", () => {
 }
 \`\`\``;
 
-    const ocr = parseAndValidateImageOcr(raw, {
+    const parsed = parseAndValidateSingleMessageSummary(raw, {
       imagesAnalyzed: 2,
       visionFallback: false,
       elapsedSeconds: 1.4,
       modelUsed: "gemini-2.5-flash",
     });
 
-    expect(ocr.rawFallbackMarkdown).toBeNull();
-    expect(ocr.overview).toBe("Build failure screenshot for @\u200beveryone");
-    expect(ocr.images).toEqual([
+    expect(parsed.rawFallbackMarkdown).toBeNull();
+    expect(parsed.overview).toBe("Build failure screenshot for @\u200beveryone");
+    expect(parsed.keyPoints).toEqual([
+      "Notify @\u200brole",
+      "CI step exited with code 1",
+    ]);
+    expect(parsed.actionItems).toEqual(["Pin missing module for @\u200bhere"]);
+    expect(parsed.images).toEqual([
       {
         label: "build.png",
         summary: "CI job failed on @\u200bhere step",
@@ -187,10 +194,10 @@ describe("parseAndValidateImageOcr", () => {
         extractedText: "PORT=8787",
       },
     ]);
-    expect(ocr.imagesAnalyzed).toBe(2);
-    expect(ocr.visionFallback).toBe(false);
+    expect(parsed.imagesAnalyzed).toBe(2);
+    expect(parsed.visionFallback).toBe(false);
 
-    const altKey = parseAndValidateImageOcr(
+    const altKey = parseAndValidateSingleMessageSummary(
       JSON.stringify({
         overview: "Alt schema",
         image_summaries: [
@@ -207,8 +214,8 @@ describe("parseAndValidateImageOcr", () => {
     expect(altKey.images).toHaveLength(1);
     expect(altKey.images[0]?.extractedText).toBe("Q4: 99%");
 
-    const rawFallback = parseAndValidateImageOcr(
-      "<think>hmm</think>Plain summary mentioning @here",
+    const rawFallback = parseAndValidateSingleMessageSummary(
+      "<think>hmm</think>Plain summary mentioning @here and <@&987654321012345678>",
       {
         imagesAnalyzed: 1,
         visionFallback: false,
@@ -216,9 +223,11 @@ describe("parseAndValidateImageOcr", () => {
         modelUsed: "gpt-4o-mini",
       }
     );
+    expect(rawFallback.keyPoints).toEqual([]);
+    expect(rawFallback.actionItems).toEqual([]);
     expect(rawFallback.images).toEqual([]);
     expect(rawFallback.rawFallbackMarkdown).toBe(
-      "Plain summary mentioning @\u200bhere"
+      "Plain summary mentioning @\u200bhere and @\u200brole"
     );
   });
 });

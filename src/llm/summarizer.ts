@@ -26,15 +26,17 @@ export interface ImageSummaryItem {
   readonly refId: number | null;
 }
 
-export interface ImageOcrEntry {
+export interface SingleMessageImageEntry {
   readonly label: string;
   readonly summary: string;
   readonly extractedText: string;
 }
 
-export interface ImageOcrResult {
+export interface SingleMessageSummaryResult {
   readonly overview: string;
-  readonly images: readonly ImageOcrEntry[];
+  readonly keyPoints: readonly string[];
+  readonly actionItems: readonly string[];
+  readonly images: readonly SingleMessageImageEntry[];
   readonly rawFallbackMarkdown: string | null;
   readonly imagesAnalyzed: number;
   readonly visionFallback: boolean;
@@ -76,7 +78,9 @@ const ALLOWED_STATUSES: ReadonlySet<string> = new Set([
 ]);
 
 export function neutralizeMentions(text: string): string {
-  return text.replace(MASS_MENTION_RE, (_m, target: string) => `@\u200b${target}`);
+  return text
+    .replace(MASS_MENTION_RE, (_m, target: string) => `@\u200b${target}`)
+    .replace(/<@&\d+>/g, "@\u200brole");
 }
 
 export function stripThinkTags(text: string): string {
@@ -319,7 +323,7 @@ export function parseAndValidateSummary(
   };
 }
 
-export function parseAndValidateImageOcr(
+export function parseAndValidateSingleMessageSummary(
   rawContent: string,
   meta: {
     imagesAnalyzed: number;
@@ -327,11 +331,13 @@ export function parseAndValidateImageOcr(
     elapsedSeconds: number;
     modelUsed: string;
   }
-): ImageOcrResult {
+): SingleMessageSummaryResult {
   const data = extractJsonObject(rawContent);
   if (!data) {
     return {
       overview: "",
+      keyPoints: [],
+      actionItems: [],
       images: [],
       rawFallbackMarkdown: neutralizeMentions(stripThinkTags(rawContent)).slice(
         0,
@@ -344,8 +350,23 @@ export function parseAndValidateImageOcr(
     };
   }
 
-  const overview = cleanStr(data.overview, 400);
-  const images: ImageOcrEntry[] = [];
+  const overview = cleanStr(data.overview, 500);
+
+  const keyPoints = Array.isArray(data.key_points)
+    ? data.key_points
+        .filter((p): p is string => typeof p === "string" && !!p.trim())
+        .map((p) => cleanStr(p, 360))
+        .slice(0, 8)
+    : [];
+
+  const actionItems = Array.isArray(data.action_items)
+    ? data.action_items
+        .filter((a): a is string => typeof a === "string" && !!a.trim())
+        .map((a) => cleanStr(a, 320))
+        .slice(0, 6)
+    : [];
+
+  const images: SingleMessageImageEntry[] = [];
   const rawList = Array.isArray(data.images)
     ? data.images
     : Array.isArray(data.image_summaries)
@@ -369,6 +390,8 @@ export function parseAndValidateImageOcr(
 
   return {
     overview,
+    keyPoints,
+    actionItems,
     images,
     rawFallbackMarkdown: null,
     imagesAnalyzed: meta.imagesAnalyzed,

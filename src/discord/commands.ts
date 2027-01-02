@@ -37,6 +37,13 @@ export const APPLICATION_COMMANDS: readonly DiscordCommandDefinition[] = [
         required: false,
       },
       {
+        name: "message",
+        type: 3, // STRING
+        description:
+          "Or summarize 1 specific message by Link or Message ID (long text, images, or both)",
+        required: false,
+      },
+      {
         name: "focus",
         type: 3, // STRING
         description: "Optional: specific topic or question to focus on",
@@ -49,22 +56,10 @@ export const APPLICATION_COMMANDS: readonly DiscordCommandDefinition[] = [
           "Optional: set True so only you can see the summary (default: visible to everyone)",
         required: false,
       },
-      {
-        name: "images_only",
-        type: 5, // BOOLEAN
-        description:
-          "Optional: summarize only images and screenshots shared in the selected range",
-        required: false,
-      },
     ],
   },
   {
     name: "TL;DR from here",
-    type: 3, // MESSAGE context menu
-    ...GUILD_ONLY_INTEGRATION,
-  },
-  {
-    name: "Summarize images",
     type: 3, // MESSAGE context menu
     ...GUILD_ONLY_INTEGRATION,
   },

@@ -63,6 +63,10 @@ export const UI_STRINGS: Readonly<Record<string, string>> = {
     "Message count must be between **{min_count} and {max_count}** for speed and accuracy",
   invalid_since:
     "Invalid time window. Examples: `30m`, `2h`, `12h`, `24h`, `3d`, `7d`, `today` (max **{max_days} days**)",
+  invalid_message_target:
+    "Invalid message link or ID. Right-click a message, choose Copy Message Link, and paste it into `message`.",
+  single_msg_wrong_channel:
+    "That link belongs to a different channel or server. Run `/tldr message:...` inside the same channel as the message.",
   session_expired:
     "This panel expired. Run the command again to open a fresh one.",
   config_panel_title: "Configure API Key & Endpoint",
@@ -138,9 +142,8 @@ export const UI_STRINGS: Readonly<Record<string, string>> = {
   help_usage_body:
     "- `/tldr count:500`: summarize the last 500 messages\n" +
     "- `/tldr since:6h`: summarize by timeframe (`30m`, `2h`, `24h`, `3d`, `today`)\n" +
-    "- `/tldr images_only:True`: summarize only shared images, screenshots, and OCR text\n" +
+    "- `/tldr message:<link or ID>`: summarize 1 specific message (long text, images/OCR, or both)\n" +
     "- Right-click any message > **Apps > TL;DR from here**: catch up from that exact message\n" +
-    "- Right-click any message > **Apps > Summarize images**: describe and OCR images on that message\n" +
     "- Summaries are visible to everyone by default; set `private:True` to keep one private",
   help_footer: "Write-Only | Chat messages are never stored on disk",
   unexpected_command_error:
@@ -166,16 +169,20 @@ export const UI_STRINGS: Readonly<Record<string, string>> = {
     "Note: capped to the most recent {used:,}/{fetched:,} messages to maintain accuracy.",
   summary_vision_fallback_note:
     "Note: the active model ({model}) does not accept image input, so attached images were skipped.",
-  summary_no_images_found:
-    "No supported images or screenshots were found in the selected range",
-  ocr_title: "Image Summary | #{channel}",
-  ocr_no_images:
-    "That message has no supported static images or GIFs to summarize",
-  ocr_vision_unsupported:
-    "The active model (`{model}`) does not support image input. Switch to a vision-capable model via `/model` to summarize images.",
+  single_msg_not_found:
+    "Could not find that message in this channel. Make sure it has not been deleted and belongs to this channel.",
+  single_msg_empty:
+    "That message has no readable text or supported images to summarize",
+  single_msg_vision_unsupported:
+    "The active model (`{model}`) does not support image input. Switch to a vision-capable model via `/model` to summarize image-only messages.",
+  single_msg_title: "Message Summary | #{channel}",
+  single_msg_points_header: "Key points",
+  single_msg_actions_header: "Action items",
+  single_msg_footer:
+    "Only visible to you | {media_badge}{elapsed:.1f}s | {model}{cache_badge}",
+  single_msg_public_footer:
+    "Requested by {requester} | {media_badge}{elapsed:.1f}s | {model}{cache_badge}",
   ocr_text_label: "Text",
-  ocr_footer:
-    "Requested by {requester} | {images} image(s) | {elapsed:.1f}s | {model}",
   summary_cache_badge: " | cache",
   summary_footer:
     "Only visible to you | {fetched} -> {lines} | {tokens:,} tok | {elapsed:.1f}s | {model}{cache_badge}",

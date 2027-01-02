@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { APPLICATION_COMMANDS } from "../src/discord/commands";
 import {
-  buildImageOcrEmbed,
+  buildSingleMessageEmbed,
   buildSummaryEmbeds,
   COLOR_INK_SLATE,
   COLOR_TERRACOTTA,
@@ -36,15 +36,20 @@ describe("UI copy hygiene", () => {
       }
     }
 
+    expect(APPLICATION_COMMANDS).toHaveLength(8);
     const tldrCmd = APPLICATION_COMMANDS.find((c) => c.name === "tldr");
     expect(
-      tldrCmd?.options?.some((o) => o.name === "images_only" && o.type === 5)
+      tldrCmd?.options?.some((o) => o.name === "message" && o.type === 3)
     ).toBe(true);
+    expect(tldrCmd?.options?.some((o) => o.name === "images_only")).toBe(false);
     expect(
       APPLICATION_COMMANDS.some(
-        (c) => c.name === "Summarize images" && c.type === 3
+        (c) => c.name === "TL;DR from here" && c.type === 3
       )
     ).toBe(true);
+    expect(
+      APPLICATION_COMMANDS.some((c) => c.name === "Summarize images")
+    ).toBe(false);
   });
 });
 
@@ -165,11 +170,51 @@ describe("buildSummaryEmbeds privacy and pagination", () => {
   });
 });
 
-describe("buildImageOcrEmbed", () => {
-  it("renders overview, escaped OCR code blocks, jump link, footer, and enforces Discord limits", () => {
-    const embed = buildImageOcrEmbed({
+describe("buildSingleMessageEmbed", () => {
+  it("renders text-only key points/action items, private styling, and cache badge", () => {
+    const embed = buildSingleMessageEmbed({
+      result: {
+        overview: "Long rollout plan for v2.1.",
+        keyPoints: ["Zero downtime cutover", "Rollback window is 30 minutes"],
+        actionItems: ["Alice verifies D1 indexes before launch"],
+        images: [],
+        rawFallbackMarkdown: null,
+        imagesAnalyzed: 0,
+        visionFallback: false,
+        elapsedSeconds: 0.9,
+        modelUsed: "gpt-4o-mini",
+      },
+      channelName: "ops",
+      authorName: "Alice",
+      messageJumpUrl: "https://discord.com/channels/1/2/3",
+      requesterDisplay: "Bob",
+      publicShare: false,
+      fromCache: true,
+    });
+
+    expect(embed.title).toBe("Message Summary | #ops");
+    expect(embed.color).toBe(COLOR_TERRACOTTA);
+    expect(embed.description).toContain(
+      "**Alice** ([jump](https://discord.com/channels/1/2/3))"
+    );
+    expect(embed.description).toContain("Long rollout plan for v2.1.");
+    expect(embed.fields?.[0]?.name).toBe("Key points");
+    expect(embed.fields?.[0]?.value).toContain("- Zero downtime cutover");
+    expect(embed.fields?.[1]?.name).toBe("Action items");
+    expect(embed.fields?.[1]?.value).toContain(
+      "- Alice verifies D1 indexes before launch"
+    );
+    expect(embed.footer?.text).toBe(
+      "Only visible to you | 0.9s | gpt-4o-mini | cache"
+    );
+  });
+
+  it("renders overview, visionFallback note, escaped OCR code blocks, jump link, footer, and enforces Discord limits", () => {
+    const embed = buildSingleMessageEmbed({
       result: {
         overview: "Two screenshots from the staging rollout.",
+        keyPoints: ["Deployment completed on worker edge"],
+        actionItems: [],
         images: [
           {
             label: "terminal.png",
@@ -184,7 +229,7 @@ describe("buildImageOcrEmbed", () => {
         ],
         rawFallbackMarkdown: null,
         imagesAnalyzed: 2,
-        visionFallback: false,
+        visionFallback: true,
         elapsedSeconds: 1.25,
         modelUsed: "gemini-2.5-flash",
       },
@@ -192,9 +237,10 @@ describe("buildImageOcrEmbed", () => {
       authorName: "Alice",
       messageJumpUrl: "https://discord.com/channels/1/2/3",
       requesterDisplay: "Bob",
+      publicShare: true,
     });
 
-    expect(embed.title).toBe("Image Summary | #ops");
+    expect(embed.title).toBe("Message Summary | #ops");
     expect(embed.color).toBe(COLOR_INK_SLATE);
     expect(embed.description).toContain(
       "**Alice** ([jump](https://discord.com/channels/1/2/3))"
@@ -202,18 +248,24 @@ describe("buildImageOcrEmbed", () => {
     expect(embed.description).toContain(
       "Two screenshots from the staging rollout."
     );
-    expect(embed.fields).toHaveLength(2);
-    expect(embed.fields?.[0]?.name).toBe("1. terminal.png");
-    expect(embed.fields?.[0]?.value).toContain("**Text:**\n```\n'''ts");
-    expect(embed.fields?.[1]?.name).toBe("2. metrics.png");
-    expect(embed.fields?.[1]?.value).toBe("Latency stayed under 40ms.");
+    expect(embed.description).toContain(
+      "Note: the active model (gemini-2.5-flash) does not accept image input, so attached images were skipped."
+    );
+    expect(embed.fields).toHaveLength(3);
+    expect(embed.fields?.[0]?.name).toBe("Key points");
+    expect(embed.fields?.[1]?.name).toBe("1. terminal.png");
+    expect(embed.fields?.[1]?.value).toContain("**Text:**\n```\n'''ts");
+    expect(embed.fields?.[2]?.name).toBe("2. metrics.png");
+    expect(embed.fields?.[2]?.value).toBe("Latency stayed under 40ms.");
     expect(embed.footer?.text).toBe(
       "Requested by Bob | 2 image(s) | 1.3s | gemini-2.5-flash"
     );
 
-    const largeEmbed = buildImageOcrEmbed({
+    const largeEmbed = buildSingleMessageEmbed({
       result: {
         overview: "Large batch of dense screenshots.",
+        keyPoints: ["Point ".repeat(40)],
+        actionItems: ["Task ".repeat(30)],
         images: Array.from({ length: 10 }, (_, idx) => ({
           label: `page-${idx + 1}.png`,
           summary: "Summary ".repeat(60),

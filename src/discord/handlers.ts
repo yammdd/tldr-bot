@@ -9,7 +9,6 @@ import {
 import { D1KeyVault } from "../security/vault";
 import { D1Store } from "../storage/d1-store";
 import { parseSinceDuration } from "./fetcher";
-import { extractMessageMediaCandidates } from "./media";
 import { DiscordRestClient } from "./rest";
 import {
   CALLBACK_TYPE,
@@ -47,9 +46,45 @@ export interface SummarySessionMeta {
   sinceMinutes?: number;
   afterMessageId?: string;
   focusQuery?: string;
-  imagesOnly?: boolean;
+  mode?: "tldr" | "single_message";
+  targetMessageId?: string;
   scopeTag: string;
   isPrivate: boolean;
+}
+
+export type ParsedMessageTarget =
+  | { ok: true; messageId: string }
+  | { ok: false; reason: "invalid" | "wrong_channel" };
+
+const SNOWFLAKE_RE = /^\d{17,22}$/;
+const MESSAGE_LINK_RE =
+  /^<?https?:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/channels\/(\d{17,22})\/(\d{17,22})\/(\d{17,22})(?:\/)?(?:\?[^>\s]*)?>?$/i;
+
+export function parseMessageTarget(
+  raw: string,
+  currentGuildId: string,
+  currentChannelId: string
+): ParsedMessageTarget {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, reason: "invalid" };
+  }
+  if (SNOWFLAKE_RE.test(trimmed)) {
+    return { ok: true, messageId: trimmed };
+  }
+  const match = MESSAGE_LINK_RE.exec(trimmed);
+  if (!match) {
+    return { ok: false, reason: "invalid" };
+  }
+  const [, linkGuildId, linkChannelId, linkMessageId] = match;
+  if (
+    linkGuildId !== currentGuildId ||
+    linkChannelId !== currentChannelId ||
+    !linkMessageId
+  ) {
+    return { ok: false, reason: "wrong_channel" };
+  }
+  return { ok: true, messageId: linkMessageId };
 }
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -226,7 +261,8 @@ async function enqueueSummarizeJob(params: {
   sinceMinutes?: number;
   afterMessageId?: string;
   focusQuery?: string;
-  imagesOnly?: boolean;
+  mode?: "tldr" | "single_message";
+  targetMessageId?: string;
   scopeTag: string;
   isPrivate: boolean;
   bypassCache: boolean;
@@ -259,7 +295,10 @@ async function enqueueSummarizeJob(params: {
     });
   }
 
-  const jobId = `tldr-${crypto.randomUUID()}`;
+  const jobId =
+    params.mode === "single_message"
+      ? `msg-${crypto.randomUUID()}`
+      : `tldr-${crypto.randomUUID()}`;
   const acquired = await params.store.tryAcquireGuildJob(
     jobId,
     params.guildId,
@@ -285,7 +324,8 @@ async function enqueueSummarizeJob(params: {
     sinceMinutes: params.sinceMinutes,
     afterMessageId: params.afterMessageId,
     focusQuery: params.focusQuery,
-    imagesOnly: params.imagesOnly,
+    mode: params.mode,
+    targetMessageId: params.targetMessageId,
     scopeTag: params.scopeTag,
     isPrivate: params.isPrivate,
     bypassCache: params.bypassCache,
@@ -564,11 +604,40 @@ async function handleSlashCommand(
     }
     const rawSince = String(getOptionValue(interaction, "since") ?? "").trim();
     const rawCount = getOptionValue(interaction, "count");
+    const rawMessage = String(
+      getOptionValue(interaction, "message") ?? ""
+    ).trim();
     const rawFocus = String(getOptionValue(interaction, "focus") ?? "").trim();
     const isPrivate = Boolean(getOptionValue(interaction, "private") ?? false);
-    const imagesOnly = Boolean(
-      getOptionValue(interaction, "images_only") ?? false
-    );
+
+    if (rawMessage) {
+      const parsed = parseMessageTarget(rawMessage, guildId, channelId);
+      if (!parsed.ok) {
+        return messageResponse({
+          content: t(
+            parsed.reason === "wrong_channel"
+              ? "single_msg_wrong_channel"
+              : "invalid_message_target"
+          ),
+          ephemeral: true,
+        });
+      }
+      return enqueueSummarizeJob({
+        interaction,
+        env,
+        store,
+        vault,
+        guildId,
+        channelId,
+        channelName: interaction.channel?.name ?? "channel",
+        focusQuery: rawFocus || undefined,
+        mode: "single_message",
+        targetMessageId: parsed.messageId,
+        scopeTag: `msg:${parsed.messageId}`,
+        isPrivate,
+        bypassCache: false,
+      });
+    }
 
     let count: number | undefined;
     let sinceMinutes: number | undefined;
@@ -606,10 +675,6 @@ async function handleSlashCommand(
       scopeTag = `count:${parsedCount}`;
     }
 
-    if (imagesOnly) {
-      scopeTag = `${scopeTag}:images`;
-    }
-
     return enqueueSummarizeJob({
       interaction,
       env,
@@ -621,7 +686,6 @@ async function handleSlashCommand(
       count,
       sinceMinutes,
       focusQuery: rawFocus || undefined,
-      imagesOnly: imagesOnly ? true : undefined,
       scopeTag,
       isPrivate,
       bypassCache: false,
@@ -647,89 +711,6 @@ async function handleSlashCommand(
       isPrivate: false,
       bypassCache: false,
     });
-  }
-
-  if (name === "Summarize images") {
-    const channelId = interaction.channel_id;
-    const targetMsgId = interaction.data?.target_id;
-    if (!channelId || !targetMsgId) {
-      return messageResponse({ content: t("guild_only"), ephemeral: true });
-    }
-
-    const status = await vault.getPublicStatus(guildId);
-    if (!status.configured) {
-      return messageResponse({ content: t("not_configured"), ephemeral: true });
-    }
-
-    if (!hasChannelHistoryPermission(interaction.app_permissions)) {
-      return messageResponse({
-        content: t("perm_no_channel_history"),
-        ephemeral: true,
-      });
-    }
-
-    // Zero-step fast pre-check when Discord resolved the target message in payload.
-    const resolvedMsg = interaction.data?.resolved?.messages?.[targetMsgId];
-    if (resolvedMsg && extractMessageMediaCandidates(resolvedMsg).length === 0) {
-      return messageResponse({ content: t("ocr_no_images"), ephemeral: true });
-    }
-
-    const caller = getCallerIdentity(interaction);
-    const waitSec = await store.checkCooldownRemaining(
-      guildId,
-      caller.id,
-      settings.userCooldownSeconds
-    );
-    if (waitSec > 0) {
-      return messageResponse({
-        content: t("cooldown_wait", { seconds: waitSec }),
-        ephemeral: true,
-      });
-    }
-
-    const jobId = `ocr-${crypto.randomUUID()}`;
-    const acquired = await store.tryAcquireGuildJob(
-      jobId,
-      guildId,
-      settings.maxConcurrentPerGuild,
-      300
-    );
-    if (!acquired) {
-      return messageResponse({ content: t("guild_busy"), ephemeral: true });
-    }
-
-    await store.touchCooldown(guildId, caller.id);
-
-    const workflowParams: SummarizeWorkflowParams = {
-      jobId,
-      guildId,
-      channelId,
-      channelName: interaction.channel?.name ?? "channel",
-      requesterId: caller.id,
-      requesterDisplay: caller.displayName,
-      applicationId: interaction.application_id,
-      interactionToken: interaction.token,
-      mode: "image_ocr",
-      targetMessageId: targetMsgId,
-      scopeTag: `ocr:${targetMsgId}`,
-      isPrivate: false,
-      bypassCache: true,
-    };
-
-    try {
-      await env.SUMMARIZE_WORKFLOW.create({
-        id: jobId,
-        params: workflowParams,
-      });
-    } catch {
-      await store.releaseGuildJob(jobId);
-      return messageResponse({
-        content: t("unexpected_command_error"),
-        ephemeral: true,
-      });
-    }
-
-    return deferResponse(false);
   }
 
   return messageResponse({
@@ -911,7 +892,8 @@ async function handleComponent(
         sinceMinutes: meta.sinceMinutes,
         afterMessageId: meta.afterMessageId,
         focusQuery: meta.focusQuery,
-        imagesOnly: meta.imagesOnly,
+        mode: meta.mode,
+        targetMessageId: meta.targetMessageId,
         scopeTag: meta.scopeTag,
         isPrivate: meta.isPrivate,
         bypassCache: true,

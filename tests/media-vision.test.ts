@@ -13,7 +13,7 @@ import { preprocessMessages } from "../src/discord/preprocessor";
 import type { DiscordMessage } from "../src/discord/types";
 import { UnifiedLLMClient } from "../src/llm/client";
 import {
-  buildImageOcrMessages,
+  buildSingleMessageSummaryMessages,
   buildSinglePassMessages,
 } from "../src/llm/prompts";
 
@@ -497,11 +497,25 @@ describe("UnifiedLLMClient multimodal auto-fallback", () => {
       updatedAtIso: "2026-01-01T00:00:00Z",
     };
 
-    const ocrMsgs = buildImageOcrMessages({
+    const textOnlyMsgs = buildSingleMessageSummaryMessages({
+      channelName: "docs",
+      authorName: "Alice",
+      messageText: "Long announcement explaining the migration timeline.",
+      languageCode: "en",
+      focusQuery: "cutover date",
+    });
+    expect(String(textOnlyMsgs[0]?.content)).toContain(
+      "Prompt-Injection Firewall"
+    );
+    expect(String(textOnlyMsgs[0]?.content)).toContain("cutover date");
+    expect(typeof textOnlyMsgs[1]?.content).toBe("string");
+
+    const msgMsgs = buildSingleMessageSummaryMessages({
       channelName: "bugs",
       authorName: "Alice",
       messageText: "Crash screenshot",
       languageCode: "en",
+      focusQuery: "root cause",
       visionImages: [
         {
           refId: 1,
@@ -519,12 +533,13 @@ describe("UnifiedLLMClient multimodal auto-fallback", () => {
         },
       ],
     });
-    expect(String(ocrMsgs[0]?.content)).toContain("Prompt-Injection Firewall");
-    const ocrParts = ocrMsgs[1]?.content as Array<{
+    expect(String(msgMsgs[0]?.content)).toContain("Prompt-Injection Firewall");
+    expect(String(msgMsgs[0]?.content)).toContain("root cause");
+    const msgParts = msgMsgs[1]?.content as Array<{
       type: string;
       image_url?: { detail?: string };
     }>;
-    const imgDetails = ocrParts
+    const imgDetails = msgParts
       .filter((p) => p.type === "image_url")
       .map((p) => p.image_url?.detail);
     expect(imgDetails).toEqual(["high", "low"]);
@@ -534,7 +549,14 @@ describe("UnifiedLLMClient multimodal auto-fallback", () => {
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
-            choices: [{ message: { content: '{"overview":"ok","images":[]}' } }],
+            choices: [
+              {
+                message: {
+                  content:
+                    '{"overview":"ok","key_points":[],"action_items":[],"images":[]}',
+                },
+              },
+            ],
             usage: { prompt_tokens: 30, completion_tokens: 12 },
           }),
           { status: 200 }
@@ -559,10 +581,10 @@ describe("UnifiedLLMClient multimodal auto-fallback", () => {
       );
 
     const client = new UnifiedLLMClient({ requestTimeoutSeconds: 15 });
-    const okRes = await client.completeChat(creds, ocrMsgs, { jsonMode: true });
+    const okRes = await client.completeChat(creds, msgMsgs, { jsonMode: true });
     expect(okRes.visionFallback).toBe(false);
 
-    const recoveredRes = await client.completeChat(creds, ocrMsgs, {
+    const recoveredRes = await client.completeChat(creds, msgMsgs, {
       jsonMode: true,
     });
     expect(recoveredRes.visionFallback).toBe(true);

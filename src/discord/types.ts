@@ -77,6 +77,7 @@ export interface DiscordMessage {
   type?: number;
   content?: string;
   timestamp?: string;
+  edited_timestamp?: string | null;
   author?: DiscordUser;
   mentions?: DiscordUser[];
   mention_roles?: string[];
@@ -85,6 +86,7 @@ export interface DiscordMessage {
   sticker_items?: DiscordStickerItem[];
   message_reference?: DiscordMessageReference;
   referenced_message?: DiscordMessage | null;
+  message_snapshots?: Array<{ message?: Partial<DiscordMessage> }>;
 }
 
 export interface DiscordInteractionOption {

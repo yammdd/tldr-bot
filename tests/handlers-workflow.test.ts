@@ -3,6 +3,8 @@ import worker, { SummarizeWorkflow } from "../src/index";
 import type { Env, SummarizeWorkflowParams } from "../src/env";
 import { D1KeyVault } from "../src/security/vault";
 import { makeSummaryCacheKey } from "../src/storage/d1-store";
+import { parseMessageTarget } from "../src/discord/handlers";
+import { extractSingleMessageContent } from "../src/workflows/summarize";
 import { createMockD1 } from "./helpers/mock-d1";
 
 const MASTER_KEY = "test-master-key-for-worker-handlers-1234567890";
@@ -386,7 +388,7 @@ describe("Worker entrypoint & SummarizeWorkflow", () => {
     expect(finalPatch.embeds?.[0]?.description).toContain("map-reduce");
   });
 
-  it("handles /tldr images_only:True scopeTag separation, no-images early exit, and visionFallback propagation", async () => {
+  it("propagates multimodal images and visionFallback in channel /tldr Single-Pass and Map-Reduce", async () => {
     const keyPair = (await crypto.subtle.generateKey("Ed25519", true, [
       "sign",
       "verify",
@@ -402,7 +404,7 @@ describe("Worker entrypoint & SummarizeWorkflow", () => {
       providerName: "DeepSeek",
       baseUrl: "https://api.deepseek.com",
       model: "deepseek-chat",
-      apiKey: "sk-imagesonlykey1234567890",
+      apiKey: "sk-channelviskey1234567890",
     });
 
     const createdWorkflows: SummarizeWorkflowParams[] = [];
@@ -420,11 +422,11 @@ describe("Worker entrypoint & SummarizeWorkflow", () => {
       VAULT_MASTER_KEY: MASTER_KEY,
     };
 
-    const tldrImgRes = await worker.fetch(
+    const tldrRes = await worker.fetch(
       await makeSignedRequest(keyPair, {
         id: "10",
         application_id: "999999",
-        token: "tok-img-only",
+        token: "tok-ch-vis",
         type: 2,
         guild_id: "100",
         channel_id: "200",
@@ -433,107 +435,25 @@ describe("Worker entrypoint & SummarizeWorkflow", () => {
         member: { user: { id: "55", username: "bob" }, roles: [] },
         data: {
           name: "tldr",
-          options: [
-            { name: "count", type: 4, value: 50 },
-            { name: "images_only", type: 5, value: true },
-          ],
+          options: [{ name: "count", type: 4, value: 50 }],
         },
       }),
       env,
       makeExecCtx()
     );
-    expect(((await tldrImgRes.json()) as { type: number }).type).toBe(5);
+    expect(((await tldrRes.json()) as { type: number }).type).toBe(5);
     expect(createdWorkflows).toHaveLength(1);
-    expect(createdWorkflows[0]?.imagesOnly).toBe(true);
-    expect(createdWorkflows[0]?.scopeTag).toBe("count:50:images");
+    expect(createdWorkflows[0]?.scopeTag).toBe("count:50");
+    expect(createdWorkflows[0]?.mode).toBeUndefined();
 
-    const textCacheKey = makeSummaryCacheKey({
-      guildId: "100",
-      channelId: "200",
-      latestMessageId: "5001",
-      scopeTag: "count:50",
-      languageCode: "en",
-      modelId: "deepseek-chat",
-    });
-    const imgCacheKey = makeSummaryCacheKey({
-      guildId: "100",
-      channelId: "200",
-      latestMessageId: "5001",
-      scopeTag: "count:50:images",
-      languageCode: "en",
-      modelId: "deepseek-chat",
-    });
-    expect(imgCacheKey).not.toBe(textCacheKey);
-
-    // Workflow early exit when imagesOnly=true and no media candidates exist
-    const earlyPatches: Array<{ content?: string }> = [];
-    let llmCalls = 0;
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const url = String(input);
-      if (url.includes("/channels/200/messages")) {
-        return Response.json([
-          {
-            id: "7001",
-            type: 0,
-            author: { id: "42", username: "alice" },
-            content: "Plain text only discussion",
-            timestamp: "2026-01-01T10:00:00Z",
-          },
-        ]);
-      }
-      if (url.includes("/guilds/100/channels")) {
-        return Response.json([{ id: "200", name: "design" }]);
-      }
-      if (url.includes("/chat/completions")) {
-        llmCalls += 1;
-        return Response.json({});
-      }
-      if (url.includes("/webhooks/999999/tok-early/messages/@original")) {
-        earlyPatches.push(JSON.parse(String(init?.body ?? "{}")));
-        return Response.json({});
-      }
-      throw new Error(`Unexpected URL: ${url}`);
-    });
-
-    const wf = new SummarizeWorkflow(makeExecCtx(), env);
-    const fakeStep = {
-      do: async (_name: string, _cfg: unknown, fn: () => Promise<unknown>) =>
-        fn(),
-    };
-    await wf.run(
-      {
-        payload: {
-          jobId: "job-img-early",
-          guildId: "100",
-          channelId: "200",
-          channelName: "design",
-          requesterId: "55",
-          requesterDisplay: "bob",
-          applicationId: "999999",
-          interactionToken: "tok-early",
-          count: 50,
-          imagesOnly: true,
-          scopeTag: "count:50:images",
-          isPrivate: false,
-          bypassCache: false,
-        },
-      } as unknown as Parameters<typeof wf.run>[0],
-      fakeStep as unknown as Parameters<typeof wf.run>[1]
-    );
-
-    expect(llmCalls).toBe(0);
-    expect(earlyPatches[earlyPatches.length - 1]?.content).toContain(
-      "No supported images or screenshots were found in the selected range"
-    );
-
-    // Single-Pass propagates imagesAnalyzed, visionFallback, imageSummaries, and persists imagesOnly in session meta
-    vi.restoreAllMocks();
+    // Single-Pass propagates imagesAnalyzed, visionFallback, imageSummaries, and uses low detail
     const spPatches: Array<{
       embeds?: Array<{
         description?: string;
         fields?: Array<{ name: string; value: string }>;
       }>;
     }> = [];
+    const sentDetails: string[] = [];
     const tinyPng = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
@@ -567,6 +487,20 @@ describe("Worker entrypoint & SummarizeWorkflow", () => {
         });
       }
       if (url.includes("/chat/completions")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          messages?: Array<{ content: unknown }>;
+        };
+        const userContent = body.messages?.[1]?.content;
+        if (Array.isArray(userContent)) {
+          for (const part of userContent as Array<{
+            type: string;
+            image_url?: { detail?: string };
+          }>) {
+            if (part.type === "image_url" && part.image_url?.detail) {
+              sentDetails.push(part.image_url.detail);
+            }
+          }
+        }
         return Response.json({
           choices: [
             {
@@ -601,6 +535,12 @@ describe("Worker entrypoint & SummarizeWorkflow", () => {
       throw new Error(`Unexpected URL: ${url}`);
     });
 
+    const wf = new SummarizeWorkflow(makeExecCtx(), env);
+    const fakeStep = {
+      do: async (_name: string, _cfg: unknown, fn: () => Promise<unknown>) =>
+        fn(),
+    };
+
     await wf.run(
       {
         payload: {
@@ -613,8 +553,7 @@ describe("Worker entrypoint & SummarizeWorkflow", () => {
           applicationId: "999999",
           interactionToken: "tok-sp-img",
           count: 50,
-          imagesOnly: true,
-          scopeTag: "count:50:images",
+          scopeTag: "count:50",
           isPrivate: false,
           bypassCache: true,
         },
@@ -622,6 +561,7 @@ describe("Worker entrypoint & SummarizeWorkflow", () => {
       fakeStep as unknown as Parameters<typeof wf.run>[1]
     );
 
+    expect(sentDetails).toEqual(["low"]);
     const spFinal = spPatches[spPatches.length - 1]?.embeds?.[0];
     expect(spFinal?.fields?.some((f) => f.name === "Images & screenshots")).toBe(
       true
@@ -629,7 +569,9 @@ describe("Worker entrypoint & SummarizeWorkflow", () => {
     expect(spFinal?.description).not.toContain("does not accept image input");
 
     const cachedRow = await db
-      .prepare("SELECT result_json FROM summary_cache ORDER BY expires_at_ms DESC LIMIT 1")
+      .prepare(
+        "SELECT result_json FROM summary_cache ORDER BY expires_at_ms DESC LIMIT 1"
+      )
       .first<{ result_json: string }>();
     const cachedSummary = JSON.parse(cachedRow?.result_json ?? "{}") as {
       imagesAnalyzed?: number;
@@ -640,19 +582,12 @@ describe("Worker entrypoint & SummarizeWorkflow", () => {
     expect(cachedSummary.visionFallback).toBe(false);
     expect(cachedSummary.imageSummaries).toHaveLength(1);
 
-    const sessionRow = await db
-      .prepare("SELECT meta_json FROM summary_sessions ORDER BY expires_at_ms DESC LIMIT 1")
-      .first<{ meta_json: string }>();
-    const sessionMeta = JSON.parse(sessionRow?.meta_json ?? "{}") as {
-      imagesOnly?: boolean;
-      scopeTag?: string;
-    };
-    expect(sessionMeta.imagesOnly).toBe(true);
-    expect(sessionMeta.scopeTag).toBe("count:50:images");
-
-    // Map-Reduce (standard /tldr) propagates visionFallback note to final embed
+    // Map-Reduce propagates visionFallback note to final embed
     vi.restoreAllMocks();
-    const mrPatches: Array<{ content?: string; embeds?: Array<{ description?: string }> }> = [];
+    const mrPatches: Array<{
+      content?: string;
+      embeds?: Array<{ description?: string }>;
+    }> = [];
     const tinyJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
     let mapVisionRejected = false;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -749,7 +684,6 @@ describe("Worker entrypoint & SummarizeWorkflow", () => {
           applicationId: "999999",
           interactionToken: "tok-mr-vis",
           count: 120,
-          imagesOnly: false,
           scopeTag: "count:120",
           isPrivate: false,
           bypassCache: true,
@@ -781,169 +715,59 @@ describe("Worker entrypoint & SummarizeWorkflow", () => {
     };
     expect(mrCachedSummary.imagesAnalyzed).toBe(1);
     expect(mrCachedSummary.visionFallback).toBe(true);
-
-    // Single-Pass imagesOnly=true when all image downloads fail exits early without calling LLM
-    vi.restoreAllMocks();
-    const dlFailPatches: Array<{ content?: string }> = [];
-    let dlFailLlmCalls = 0;
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const url = String(input);
-      if (url.includes("/channels/200/messages")) {
-        return Response.json([
-          {
-            id: "8501",
-            type: 0,
-            author: { id: "42", username: "alice" },
-            content: "Broken image link",
-            attachments: [
-              {
-                filename: "dead.png",
-                content_type: "image/png",
-                proxy_url:
-                  "https://media.discordapp.net/attachments/1/2/dead.png?ex=1",
-              },
-            ],
-            timestamp: "2026-01-01T10:00:00Z",
-          },
-        ]);
-      }
-      if (url.includes("/guilds/100/channels")) {
-        return Response.json([{ id: "200", name: "design" }]);
-      }
-      if (url.includes("media.discordapp.net")) {
-        return new Response("not found", { status: 404 });
-      }
-      if (url.includes("/chat/completions")) {
-        dlFailLlmCalls += 1;
-        return Response.json({});
-      }
-      if (url.includes("/webhooks/999999/tok-dl-fail/messages/@original")) {
-        dlFailPatches.push(JSON.parse(String(init?.body ?? "{}")));
-        return Response.json({});
-      }
-      throw new Error(`Unexpected URL: ${url}`);
-    });
-
-    await wf.run(
-      {
-        payload: {
-          jobId: "job-dl-fail",
-          guildId: "100",
-          channelId: "200",
-          channelName: "design",
-          requesterId: "55",
-          requesterDisplay: "bob",
-          applicationId: "999999",
-          interactionToken: "tok-dl-fail",
-          count: 50,
-          imagesOnly: true,
-          scopeTag: "count:50:images",
-          isPrivate: false,
-          bypassCache: true,
-        },
-      } as unknown as Parameters<typeof wf.run>[0],
-      fakeStep as unknown as Parameters<typeof wf.run>[1]
-    );
-    expect(dlFailLlmCalls).toBe(0);
-    expect(dlFailPatches[dlFailPatches.length - 1]?.content).toContain(
-      "No supported images or screenshots were found"
-    );
-
-    // Single-Pass imagesOnly=true when model rejects vision returns ocr_vision_unsupported and skips cache
-    vi.restoreAllMocks();
-    const rejPatches: Array<{ content?: string }> = [];
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const url = String(input);
-      if (url.includes("/channels/200/messages")) {
-        return Response.json([
-          {
-            id: "8601",
-            type: 0,
-            author: { id: "42", username: "alice" },
-            content: "Screenshot",
-            attachments: [
-              {
-                filename: "cap.png",
-                content_type: "image/png",
-                proxy_url:
-                  "https://media.discordapp.net/attachments/1/2/cap.png?ex=1",
-              },
-            ],
-            timestamp: "2026-01-01T10:00:00Z",
-          },
-        ]);
-      }
-      if (url.includes("/guilds/100/channels")) {
-        return Response.json([{ id: "200", name: "design" }]);
-      }
-      if (url.includes("media.discordapp.net")) {
-        return new Response(tinyJpeg, {
-          status: 200,
-          headers: { "content-type": "image/jpeg" },
-        });
-      }
-      if (url.includes("/chat/completions")) {
-        const body = JSON.parse(String(init?.body ?? "{}")) as {
-          messages?: Array<{ content: unknown }>;
-        };
-        if ((body.messages ?? []).some((m) => Array.isArray(m.content))) {
-          return new Response(
-            JSON.stringify({ error: { message: "image_url not supported" } }),
-            { status: 422 }
-          );
-        }
-        return Response.json({
-          choices: [{ message: { content: '{"overview":"text fallback"}' } }],
-          usage: { prompt_tokens: 10, completion_tokens: 5 },
-        });
-      }
-      if (url.includes("/webhooks/999999/tok-rej-img/messages/@original")) {
-        rejPatches.push(JSON.parse(String(init?.body ?? "{}")));
-        return Response.json({});
-      }
-      throw new Error(`Unexpected URL: ${url}`);
-    });
-
-    await wf.run(
-      {
-        payload: {
-          jobId: "job-rej-img",
-          guildId: "100",
-          channelId: "200",
-          channelName: "design",
-          requesterId: "55",
-          requesterDisplay: "bob",
-          applicationId: "999999",
-          interactionToken: "tok-rej-img",
-          count: 50,
-          imagesOnly: true,
-          scopeTag: "count:50:images-rej",
-          isPrivate: false,
-          bypassCache: true,
-        },
-      } as unknown as Parameters<typeof wf.run>[0],
-      fakeStep as unknown as Parameters<typeof wf.run>[1]
-    );
-    expect(rejPatches[rejPatches.length - 1]?.content).toContain(
-      "The active model (`deepseek-chat`) does not support image input."
-    );
-    const rejCacheRow = await db
-      .prepare("SELECT result_json FROM summary_cache WHERE cache_key = ?")
-      .bind(
-        makeSummaryCacheKey({
-          guildId: "100",
-          channelId: "200",
-          latestMessageId: "8601",
-          scopeTag: "count:50:images-rej",
-          languageCode: "en",
-          modelId: "deepseek-chat",
-        })
-      )
-      .first<{ result_json: string }>();
-    expect(rejCacheRow).toBeNull();
   });
 
-  it("enqueues Summarize images via workflow with fast pre-check, concurrency guard, and caption cleanup", async () => {
+  it("handles /tldr message:<link or ID> validation, IDOR guard, long text/embed/snapshots, cache bust, vision fallbacks, and Regenerate", async () => {
+    const guildId = "100000000000000001";
+    const channelId = "200000000000000002";
+    const otherChannelId = "200000000000000099";
+    const otherGuildId = "100000000000000099";
+    const targetMsgId = "300000000000000003";
+
+    // Direct unit checks on parseMessageTarget and extractSingleMessageContent
+    expect(parseMessageTarget("not-a-link", guildId, channelId)).toEqual({
+      ok: false,
+      reason: "invalid",
+    });
+    expect(
+      parseMessageTarget(
+        `https://discord.com/channels/${guildId}/${otherChannelId}/${targetMsgId}`,
+        guildId,
+        channelId
+      )
+    ).toEqual({ ok: false, reason: "wrong_channel" });
+    expect(
+      parseMessageTarget(
+        `https://discord.com/channels/${otherGuildId}/${channelId}/${targetMsgId}`,
+        guildId,
+        channelId
+      )
+    ).toEqual({ ok: false, reason: "wrong_channel" });
+    expect(
+      parseMessageTarget(
+        `<https://ptb.discord.com/channels/${guildId}/${channelId}/${targetMsgId}?foo=bar>`,
+        guildId,
+        channelId
+      )
+    ).toEqual({ ok: true, messageId: targetMsgId });
+    expect(parseMessageTarget(targetMsgId, guildId, channelId)).toEqual({
+      ok: true,
+      messageId: targetMsgId,
+    });
+
+    const videoOnlyExtracted = extractSingleMessageContent({
+      id: targetMsgId,
+      attachments: [
+        {
+          filename: "clip.mp4",
+          content_type: "video/mp4",
+          proxy_url: "https://media.discordapp.net/attachments/1/2/clip.mp4?ex=1",
+        },
+      ],
+    });
+    expect(videoOnlyExtracted.hasText).toBe(false);
+    expect(videoOnlyExtracted.mediaCandidates).toEqual([]);
+
     const keyPair = (await crypto.subtle.generateKey("Ed25519", true, [
       "sign",
       "verify",
@@ -954,12 +778,12 @@ describe("Worker entrypoint & SummarizeWorkflow", () => {
 
     const db = createMockD1();
     const vault = new D1KeyVault(db, MASTER_KEY);
-    await vault.setConfig("100", {
+    await vault.setConfig(guildId, {
       providerId: "openai",
       providerName: "OpenAI",
       baseUrl: "https://api.openai.com/v1",
       model: "gpt-4o-mini",
-      apiKey: "sk-ocrcontextkey1234567890",
+      apiKey: "sk-singlemsgkey1234567890",
     });
 
     const createdWorkflows: SummarizeWorkflowParams[] = [];
@@ -977,136 +801,129 @@ describe("Worker entrypoint & SummarizeWorkflow", () => {
       VAULT_MASTER_KEY: MASTER_KEY,
     };
 
-    // 1. Fast pre-check rejects video-only resolved message ephemerally with 0 workflow created
-    const res1 = await worker.fetch(
-      await makeSignedRequest(keyPair, {
-        id: "21",
-        application_id: "999999",
-        token: "tok-ocr-none",
-        type: 2,
-        guild_id: "100",
-        channel_id: "200",
-        channel: { id: "200", name: "general" },
-        app_permissions: String((1n << 10n) | (1n << 16n)),
-        member: { user: { id: "101", username: "u1" }, roles: [] },
-        data: {
-          name: "Summarize images",
-          type: 3,
-          target_id: "9001",
-          resolved: {
-            messages: {
-              "9001": {
-                id: "9001",
-                author: { id: "7", username: "alice" },
-                content: "Just a clip",
-                attachments: [
-                  {
-                    filename: "clip.mp4",
-                    content_type: "video/mp4",
-                    proxy_url:
-                      "https://media.discordapp.net/attachments/1/2/clip.mp4?ex=1",
-                  },
-                ],
-              },
-            },
-          },
-        },
-      }),
-      env,
-      makeExecCtx()
-    );
-    const body1 = (await res1.json()) as {
-      type: number;
-      data?: { content?: string; flags?: number };
-    };
-    expect(body1.type).toBe(4);
-    expect(body1.data?.flags).toBe(64);
-    expect(body1.data?.content).toBe(
-      "That message has no supported static images or GIFs to summarize"
-    );
+    const callTldr = async (
+      id: string,
+      userId: string,
+      options: Array<{ name: string; type: number; value: string | number | boolean }>
+    ) =>
+      worker.fetch(
+        await makeSignedRequest(keyPair, {
+          id,
+          application_id: "999999",
+          token: `tok-${id}`,
+          type: 2,
+          guild_id: guildId,
+          channel_id: channelId,
+          channel: { id: channelId, name: "general" },
+          app_permissions: String((1n << 10n) | (1n << 16n)),
+          member: { user: { id: userId, username: `u${userId}` }, roles: [] },
+          data: { name: "tldr", options },
+        }),
+        env,
+        makeExecCtx()
+      );
+
+    // 1. Invalid target rejected ephemerally
+    const invalidRes = (await (
+      await callTldr("31", "101", [
+        { name: "message", type: 3, value: "hello world" },
+      ])
+    ).json()) as { type: number; data?: { content?: string; flags?: number } };
+    expect(invalidRes.type).toBe(4);
+    expect(invalidRes.data?.flags).toBe(64);
+    expect(invalidRes.data?.content).toContain("Invalid message link or ID");
     expect(createdWorkflows).toHaveLength(0);
 
-    // 2. Valid image message enqueues workflow with mode="image_ocr" and defers
-    const res2 = await worker.fetch(
-      await makeSignedRequest(keyPair, {
-        id: "22",
-        application_id: "999999",
-        token: "tok-ocr-enqueue",
-        type: 2,
-        guild_id: "100",
-        channel_id: "200",
-        channel: { id: "200", name: "general" },
-        app_permissions: String((1n << 10n) | (1n << 16n)),
-        member: { user: { id: "102", username: "u2" }, roles: [] },
-        data: {
-          name: "Summarize images",
+    // 2. Cross-channel and cross-guild links rejected (IDOR guard)
+    const wrongChRes = (await (
+      await callTldr("32", "102", [
+        {
+          name: "message",
           type: 3,
-          target_id: "9003",
-          resolved: {
-            messages: {
-              "9003": {
-                id: "9003",
-                author: { id: "7", username: "alice" },
-                content: "Screenshot",
-                attachments: [
-                  {
-                    filename: "trace.png",
-                    content_type: "image/png",
-                    proxy_url:
-                      "https://media.discordapp.net/attachments/1/2/trace.png?ex=1",
-                  },
-                ],
-              },
-            },
-          },
+          value: `https://discord.com/channels/${guildId}/${otherChannelId}/${targetMsgId}`,
         },
-      }),
-      env,
-      makeExecCtx()
-    );
-    expect(((await res2.json()) as { type: number }).type).toBe(5);
-    expect(createdWorkflows).toHaveLength(1);
-    expect(createdWorkflows[0]?.mode).toBe("image_ocr");
-    expect(createdWorkflows[0]?.targetMessageId).toBe("9003");
-    const firstJobId = createdWorkflows[0]!.jobId;
+      ])
+    ).json()) as { type: number; data?: { content?: string; flags?: number } };
+    expect(wrongChRes.type).toBe(4);
+    expect(wrongChRes.data?.flags).toBe(64);
+    expect(wrongChRes.data?.content).toContain("different channel or server");
 
-    // 3. Guild concurrency limit blocks excess OCR jobs
-    await db
-      .prepare(
-        "INSERT INTO active_jobs (job_id, guild_id, expires_at_ms) VALUES (?, ?, ?)"
-      )
-      .bind("ocr-other-busy", "100", Date.now() + 60_000)
-      .run();
-    const resBusy = await worker.fetch(
-      await makeSignedRequest(keyPair, {
-        id: "23",
-        application_id: "999999",
-        token: "tok-ocr-busy",
-        type: 2,
-        guild_id: "100",
-        channel_id: "200",
-        channel: { id: "200", name: "general" },
-        app_permissions: String((1n << 10n) | (1n << 16n)),
-        member: { user: { id: "103", username: "u3" }, roles: [] },
-        data: { name: "Summarize images", type: 3, target_id: "9004" },
-      }),
-      env,
-      makeExecCtx()
-    );
-    const bodyBusy = (await resBusy.json()) as {
-      type: number;
-      data?: { content?: string; flags?: number };
-    };
-    expect(bodyBusy.type).toBe(4);
-    expect(bodyBusy.data?.flags).toBe(64);
-    expect(bodyBusy.data?.content).toContain("concurrent summary limit");
-    expect(createdWorkflows).toHaveLength(1);
+    const wrongGuildRes = (await (
+      await callTldr("33", "103", [
+        {
+          name: "message",
+          type: 3,
+          value: `https://discord.com/channels/${otherGuildId}/${channelId}/${targetMsgId}`,
+        },
+      ])
+    ).json()) as { type: number; data?: { content?: string; flags?: number } };
+    expect(wrongGuildRes.type).toBe(4);
+    expect(wrongGuildRes.data?.flags).toBe(64);
+    expect(wrongGuildRes.data?.content).toContain("different channel or server");
+    expect(createdWorkflows).toHaveLength(0);
 
-    // 4. Execute SummarizeWorkflow mode="image_ocr" (vision unsupported + happy path with caption cleanup)
-    const patches = new Map<string, Record<string, unknown>>();
-    const capturedUserTexts: string[] = [];
+    // 3. Valid raw ID enqueues private single_message workflow
+    const rawRes = (await (
+      await callTldr("34", "104", [
+        { name: "message", type: 3, value: targetMsgId },
+        { name: "focus", type: 3, value: "deadlines" },
+        { name: "private", type: 5, value: true },
+      ])
+    ).json()) as { type: number; data?: { flags?: number } };
+    expect(rawRes.type).toBe(5);
+    expect(rawRes.data?.flags).toBe(64);
+    expect(createdWorkflows[0]?.mode).toBe("single_message");
+    expect(createdWorkflows[0]?.targetMessageId).toBe(targetMsgId);
+    expect(createdWorkflows[0]?.scopeTag).toBe(`msg:${targetMsgId}`);
+    expect(createdWorkflows[0]?.focusQuery).toBe("deadlines");
+    expect(createdWorkflows[0]?.isPrivate).toBe(true);
+
+    // 4. Valid ptb.discord.com link enqueues public single_message workflow
+    const ptbRes = (await (
+      await callTldr("35", "105", [
+        {
+          name: "message",
+          type: 3,
+          value: `https://ptb.discord.com/channels/${guildId}/${channelId}/${targetMsgId}`,
+        },
+      ])
+    ).json()) as { type: number };
+    expect(ptbRes.type).toBe(5);
+    expect(createdWorkflows[1]?.mode).toBe("single_message");
+    expect(createdWorkflows[1]?.targetMessageId).toBe(targetMsgId);
+    expect(createdWorkflows[1]?.isPrivate).toBe(false);
+
+    // Workflow test harness
+    const patches = new Map<
+      string,
+      {
+        content?: string | null;
+        embeds?: Array<{
+          title?: string;
+          description?: string;
+          color?: number;
+          fields?: Array<{ name: string; value: string }>;
+          footer?: { text: string };
+        }>;
+        components?: Array<{
+          components?: Array<{ custom_id?: string; label?: string }>;
+        }>;
+        allowed_mentions?: { parse: string[] };
+      }
+    >();
+    const capturedPrompts: string[] = [];
+    let llmCalls = 0;
     const tinyJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
-    let llmMode: "reject_vision" | "happy" = "reject_vision";
+
+    let scenario:
+      | "not_found"
+      | "video_only"
+      | "long_text"
+      | "image_only_reject"
+      | "mixed_fallback"
+      | "mixed_happy" = "not_found";
+    let currentEditedTimestamp: string | null = null;
+    const longParagraph = "DETAILED_CLAUSE ".repeat(80); // > 1200 chars
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
@@ -1115,10 +932,73 @@ describe("Worker entrypoint & SummarizeWorkflow", () => {
         patches.set(tok, JSON.parse(String(init?.body ?? "{}")));
         return Response.json({});
       }
-      if (url.includes("/channels/200/messages/9003")) {
+      if (url.includes(`/channels/${channelId}/messages/${targetMsgId}`)) {
+        if (scenario === "not_found") {
+          return new Response("Unknown Message", { status: 404 });
+        }
+        if (scenario === "video_only") {
+          return Response.json({
+            id: targetMsgId,
+            channel_id: channelId,
+            author: { id: "7", username: "alice" },
+            content: "",
+            attachments: [
+              {
+                filename: "clip.mp4",
+                content_type: "video/mp4",
+                proxy_url:
+                  "https://media.discordapp.net/attachments/1/2/clip.mp4?ex=1",
+              },
+            ],
+          });
+        }
+        if (scenario === "long_text") {
+          return Response.json({
+            id: targetMsgId,
+            channel_id: channelId,
+            edited_timestamp: currentEditedTimestamp,
+            author: { id: "7", username: "alice", global_name: "Alice" },
+            content: `Rollout note: ${longParagraph} END_MARKER`,
+            embeds: [
+              {
+                type: "rich",
+                title: "Release Checklist",
+                description: "Verify D1 schema before switching traffic.",
+                fields: [
+                  { name: "Owner", value: "Bob", inline: true },
+                  { name: "Deadline", value: "Friday 17:00 UTC", inline: true },
+                ],
+                footer: { text: "v2.1 staging" },
+              },
+            ],
+            message_snapshots: [
+              {
+                message: {
+                  content: "Forwarded context from ops: latency < 35ms.",
+                },
+              },
+            ],
+          });
+        }
+        if (scenario === "image_only_reject") {
+          return Response.json({
+            id: targetMsgId,
+            channel_id: channelId,
+            author: { id: "7", username: "alice", global_name: "Alice" },
+            content: "",
+            attachments: [
+              {
+                filename: "only.png",
+                content_type: "image/png",
+                proxy_url:
+                  "https://media.discordapp.net/attachments/1/2/only.png?ex=1",
+              },
+            ],
+          });
+        }
         return Response.json({
-          id: "9003",
-          channel_id: "200",
+          id: targetMsgId,
+          channel_id: channelId,
           author: { id: "7", username: "alice", global_name: "Alice" },
           content: "Hey <@88> check this <:alert:12345> stack trace",
           mentions: [{ id: "88", username: "bob_dev", global_name: "Bob" }],
@@ -1140,18 +1020,25 @@ describe("Worker entrypoint & SummarizeWorkflow", () => {
         });
       }
       if (url.includes("/chat/completions")) {
+        llmCalls += 1;
         const body = JSON.parse(String(init?.body ?? "{}")) as {
           messages?: Array<{ content: unknown }>;
         };
         const userContent = body.messages?.[1]?.content;
-        if (Array.isArray(userContent)) {
-          const firstText = (userContent[0] as { text?: string })?.text ?? "";
-          capturedUserTexts.push(firstText);
+        if (typeof userContent === "string") {
+          capturedPrompts.push(userContent);
+        } else if (Array.isArray(userContent)) {
+          capturedPrompts.push(
+            (userContent[0] as { text?: string })?.text ?? ""
+          );
         }
         const hasMultimodal = (body.messages ?? []).some((m) =>
           Array.isArray(m.content)
         );
-        if (llmMode === "reject_vision" && hasMultimodal) {
+        if (
+          (scenario === "image_only_reject" || scenario === "mixed_fallback") &&
+          hasMultimodal
+        ) {
           return new Response(
             JSON.stringify({ error: { message: "image_url not supported" } }),
             { status: 422 }
@@ -1162,14 +1049,31 @@ describe("Worker entrypoint & SummarizeWorkflow", () => {
             {
               message: {
                 content: JSON.stringify({
-                  overview: "Error trace from staging deployment.",
-                  images: [
-                    {
-                      label: "trace.png",
-                      summary: "Shows a D1 binding error.",
-                      extracted_text: "Error: DB undefined @everyone",
-                    },
-                  ],
+                  overview:
+                    scenario === "long_text"
+                      ? `Release note summary (${currentEditedTimestamp ?? "v1"}).`
+                      : "Error trace from staging deployment.",
+                  key_points:
+                    scenario === "long_text"
+                      ? [
+                          "D1 schema must be verified before cutover",
+                          "Deadline is Friday 17:00 UTC",
+                        ]
+                      : ["Staging worker raised a DB binding error"],
+                  action_items:
+                    scenario === "long_text"
+                      ? ["Bob validates staging before Friday"]
+                      : [],
+                  images:
+                    scenario === "mixed_happy"
+                      ? [
+                          {
+                            label: "trace.png",
+                            summary: "Shows a D1 binding error.",
+                            extracted_text: "Error: DB undefined @everyone",
+                          },
+                        ]
+                      : [],
                 }),
               },
             },
@@ -1186,58 +1090,176 @@ describe("Worker entrypoint & SummarizeWorkflow", () => {
         fn(),
     };
 
-    // Vision rejected
-    llmMode = "reject_vision";
-    await wf.run(
-      {
-        payload: {
-          ...createdWorkflows[0]!,
-          jobId: "ocr-rej",
-          interactionToken: "tok-ocr-novision",
-        },
-      } as unknown as Parameters<typeof wf.run>[0],
-      fakeStep as unknown as Parameters<typeof wf.run>[1]
+    const runMsgJob = async (
+      jobId: string,
+      token: string,
+      extra: Partial<SummarizeWorkflowParams> = {}
+    ) =>
+      wf.run(
+        {
+          payload: {
+            ...createdWorkflows[1]!,
+            jobId,
+            interactionToken: token,
+            ...extra,
+          },
+        } as unknown as Parameters<typeof wf.run>[0],
+        fakeStep as unknown as Parameters<typeof wf.run>[1]
+      );
+
+    // 5. 404 returns friendly not found message
+    scenario = "not_found";
+    await runMsgJob("msg-404", "tok-404");
+    expect(patches.get("tok-404")?.content).toContain(
+      "Could not find that message in this channel"
     );
-    expect(patches.get("tok-ocr-novision")?.content).toContain(
+    expect(llmCalls).toBe(0);
+
+    // 6. Video-only exits early with 0 LLM calls
+    scenario = "video_only";
+    await runMsgJob("msg-vid", "tok-vid");
+    expect(patches.get("tok-vid")?.content).toContain(
+      "no readable text or supported images"
+    );
+    expect(llmCalls).toBe(0);
+
+    // 7. Long text + embed + forwarded snapshot preserves >800 chars, saves Regenerate session, hits cache, busts on edited_timestamp
+    scenario = "long_text";
+    currentEditedTimestamp = null;
+    await runMsgJob("msg-long-1", "tok-long-1");
+    expect(llmCalls).toBe(1);
+    const sentLongPrompt = capturedPrompts[0] ?? "";
+    expect(sentLongPrompt.length).toBeGreaterThan(1200);
+    expect(sentLongPrompt).toContain("END_MARKER");
+    expect(sentLongPrompt).toContain("Release Checklist");
+    expect(sentLongPrompt).toContain("Deadline: Friday 17:00 UTC");
+    expect(sentLongPrompt).toContain(
+      "[Forwarded message]\nForwarded context from ops: latency < 35ms."
+    );
+    const longPatch = patches.get("tok-long-1");
+    expect(longPatch?.embeds?.[0]?.title).toBe("Message Summary | #general");
+    expect(longPatch?.embeds?.[0]?.fields?.[0]?.name).toBe("Key points");
+    expect(longPatch?.embeds?.[0]?.fields?.[1]?.name).toBe("Action items");
+    const regenCustomId =
+      longPatch?.components?.[0]?.components?.[0]?.custom_id ?? "";
+    expect(regenCustomId.startsWith("sum:regen:")).toBe(true);
+
+    // Cache hit (same edited_timestamp) -> 0 new LLM calls
+    await runMsgJob("msg-long-cache", "tok-long-cache");
+    expect(llmCalls).toBe(1);
+    expect(patches.get("tok-long-cache")?.embeds?.[0]?.footer?.text).toContain(
+      "| cache"
+    );
+
+    // Cache bust when message is edited
+    currentEditedTimestamp = "2026-01-02T12:00:00Z";
+    await runMsgJob("msg-long-edited", "tok-long-edited");
+    expect(llmCalls).toBe(2);
+    expect(patches.get("tok-long-edited")?.embeds?.[0]?.description).toContain(
+      "2026-01-02T12:00:00Z"
+    );
+
+    // 8. Regenerate button re-enqueues mode="single_message" with bypassCache=true
+    // Release the earlier unused enqueue lease so guild concurrency slot (max 2) allows Regenerate.
+    await db
+      .prepare("DELETE FROM active_jobs WHERE job_id = ?")
+      .bind(createdWorkflows[0]!.jobId)
+      .run();
+    const regenRes = await worker.fetch(
+      await makeSignedRequest(keyPair, {
+        id: "36",
+        application_id: "999999",
+        token: "tok-regen-btn",
+        type: 3,
+        guild_id: guildId,
+        channel_id: channelId,
+        app_permissions: String((1n << 10n) | (1n << 16n)),
+        member: { user: { id: "106", username: "u106" }, roles: [] },
+        data: { custom_id: regenCustomId, component_type: 2 },
+      }),
+      env,
+      makeExecCtx()
+    );
+    expect(((await regenRes.json()) as { type: number }).type).toBe(7);
+    const regenWf = createdWorkflows[createdWorkflows.length - 1];
+    expect(regenWf?.mode).toBe("single_message");
+    expect(regenWf?.targetMessageId).toBe(targetMsgId);
+    expect(regenWf?.bypassCache).toBe(true);
+
+    // 9. Image-only rejected by text-only model -> single_msg_vision_unsupported, NOT cached
+    scenario = "image_only_reject";
+    await runMsgJob("msg-img-rej", "tok-img-rej", {
+      scopeTag: `msg:${targetMsgId}:rej`,
+      bypassCache: true,
+    });
+    expect(patches.get("tok-img-rej")?.content).toContain(
       "The active model (`gpt-4o-mini`) does not support image input."
     );
+    const rejCacheRow = await db
+      .prepare("SELECT result_json FROM summary_cache WHERE cache_key = ?")
+      .bind(
+        makeSummaryCacheKey({
+          guildId,
+          channelId,
+          latestMessageId: `${targetMsgId}:`,
+          scopeTag: `msg:${targetMsgId}:rej`,
+          languageCode: "en",
+          modelId: "gpt-4o-mini",
+        })
+      )
+      .first<{ result_json: string }>();
+    expect(rejCacheRow).toBeNull();
 
-    // Happy path + release active_jobs lease
-    llmMode = "happy";
-    await wf.run(
-      {
-        payload: {
-          ...createdWorkflows[0]!,
-          interactionToken: "tok-ocr-happy",
-        },
-      } as unknown as Parameters<typeof wf.run>[0],
-      fakeStep as unknown as Parameters<typeof wf.run>[1]
+    // 10. Mixed text+image vision fallback still summarizes text with fallback note and caches
+    scenario = "mixed_fallback";
+    await runMsgJob("msg-mix-fb", "tok-mix-fb", {
+      scopeTag: `msg:${targetMsgId}:fb`,
+      bypassCache: true,
+    });
+    expect(patches.get("tok-mix-fb")?.embeds?.[0]?.description).toContain(
+      "does not accept image input, so attached images were skipped."
     );
+    const fbCacheRow = await db
+      .prepare("SELECT result_json FROM summary_cache WHERE cache_key = ?")
+      .bind(
+        makeSummaryCacheKey({
+          guildId,
+          channelId,
+          latestMessageId: `${targetMsgId}:`,
+          scopeTag: `msg:${targetMsgId}:fb`,
+          languageCode: "en",
+          modelId: "gpt-4o-mini",
+        })
+      )
+      .first<{ result_json: string }>();
+    expect(
+      (JSON.parse(fbCacheRow?.result_json ?? "{}") as { visionFallback?: boolean })
+        .visionFallback
+    ).toBe(true);
 
-    expect(capturedUserTexts[capturedUserTexts.length - 1]).toContain(
+    // 11. Mixed text+image happy path + caption cleanup + active_jobs lease release
+    scenario = "mixed_happy";
+    const firstJobId = createdWorkflows[1]!.jobId;
+    await runMsgJob(firstJobId, "tok-mix-happy", {
+      scopeTag: `msg:${targetMsgId}:happy`,
+      bypassCache: true,
+    });
+
+    expect(capturedPrompts[capturedPrompts.length - 1]).toContain(
       "Hey @Bob check this :alert: stack trace"
     );
-    const happyPatch = patches.get("tok-ocr-happy") as {
-      content?: string | null;
-      embeds?: Array<{
-        title?: string;
-        description?: string;
-        fields?: Array<{ name: string; value: string }>;
-        footer?: { text: string };
-      }>;
-      allowed_mentions?: { parse: string[] };
-    };
-    expect(happyPatch.content).toBeNull();
-    expect(happyPatch.allowed_mentions).toEqual({ parse: [] });
-    expect(happyPatch.embeds?.[0]?.title).toBe("Image Summary | #general");
-    expect(happyPatch.embeds?.[0]?.description).toContain(
-      "https://discord.com/channels/100/200/9003"
+    const happyPatch = patches.get("tok-mix-happy");
+    expect(happyPatch?.content).toBeNull();
+    expect(happyPatch?.allowed_mentions).toEqual({ parse: [] });
+    expect(happyPatch?.embeds?.[0]?.title).toBe("Message Summary | #general");
+    expect(happyPatch?.embeds?.[0]?.description).toContain(
+      `https://discord.com/channels/${guildId}/${channelId}/${targetMsgId}`
     );
-    expect(happyPatch.embeds?.[0]?.fields?.[0]?.name).toBe("trace.png");
-    expect(happyPatch.embeds?.[0]?.fields?.[0]?.value).toContain(
-      "Error: DB undefined @\u200beveryone"
+    const traceField = happyPatch?.embeds?.[0]?.fields?.find(
+      (f) => f.name === "trace.png"
     );
-    expect(happyPatch.embeds?.[0]?.footer?.text).toContain("1 image(s)");
+    expect(traceField?.value).toContain("Error: DB undefined @\u200beveryone");
+    expect(happyPatch?.embeds?.[0]?.footer?.text).toContain("1 image(s) |");
 
     const remainingLease = await db
       .prepare("SELECT COUNT(*) AS cnt FROM active_jobs WHERE job_id = ?")
