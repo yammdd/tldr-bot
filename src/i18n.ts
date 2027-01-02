@@ -156,11 +156,24 @@ export const UI_STRINGS: Readonly<Record<string, string>> = {
   summary_decisions_header: "Decisions & action items",
   summary_open_header: "Open questions",
   summary_highlights_header: "Links & files",
+  summary_images_header: "Images & screenshots",
   summary_mentions_header: "Mentions of you",
   summary_jump_link: "jump",
   summary_jump_full: "jump",
   summary_capped_note:
     "Note: capped to the most recent {used:,}/{fetched:,} messages to maintain accuracy.",
+  summary_vision_fallback_note:
+    "Note: the active model ({model}) does not accept image input, so attached images were skipped.",
+  summary_no_images_found:
+    "No supported images or screenshots were found in the selected range",
+  ocr_title: "Image Summary | #{channel}",
+  ocr_no_images:
+    "That message has no supported static images or GIFs to summarize",
+  ocr_vision_unsupported:
+    "The active model (`{model}`) does not support image input. Switch to a vision-capable model via `/model` to summarize images.",
+  ocr_text_label: "Text",
+  ocr_footer:
+    "Requested by {requester} | {images} image(s) | {elapsed:.1f}s | {model}",
   summary_cache_badge: " | cache",
   summary_footer:
     "Only visible to you | {fetched} -> {lines} | {tokens:,} tok | {elapsed:.1f}s | {model}{cache_badge}",

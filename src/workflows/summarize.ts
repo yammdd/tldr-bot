@@ -87,6 +87,8 @@ interface MapStepOutput {
   segmentJsonStr: string;
   promptTokens: number;
   completionTokens: number;
+  imagesAnalyzed: number;
+  visionFallback: boolean;
 }
 
 function classifyError(err: unknown): Error {
@@ -179,6 +181,7 @@ async function deliverSummary(params: {
     sinceMinutes: params.wf.sinceMinutes,
     afterMessageId: params.wf.afterMessageId,
     focusQuery: params.wf.focusQuery,
+    imagesOnly: params.wf.imagesOnly,
     scopeTag: params.wf.scopeTag,
     isPrivate: params.wf.isPrivate,
   };
@@ -294,6 +297,11 @@ export class SummarizeWorkflow extends WorkflowEntrypoint<
             maxSingleMessageChars: settings.maxSingleMessageChars,
           });
 
+          if (wf.imagesOnly && conv.mediaCandidates.length === 0) {
+            await safePatch(t("summary_no_images_found"));
+            return { done: true };
+          }
+
           const nonBreakTurnCount = conv.turns.filter(
             (turn) => !turn.isSessionBreak
           ).length;
@@ -373,6 +381,7 @@ export class SummarizeWorkflow extends WorkflowEntrypoint<
               transcriptText: renderChunkText(plan.chunks[0]!),
               languageCode: langCode,
               focusQuery: wf.focusQuery,
+              imagesOnly: wf.imagesOnly,
               visionImages,
             });
 
@@ -399,6 +408,8 @@ export class SummarizeWorkflow extends WorkflowEntrypoint<
               keptRawMessages: plan.keptRawMessages,
               totalRawMessages: plan.totalRawMessages,
               modelUsed: creds.model,
+              imagesAnalyzed: visionImages.length,
+              visionFallback: Boolean(resp.visionFallback),
             });
 
             await store.setCachedSummary(
@@ -551,6 +562,7 @@ export class SummarizeWorkflow extends WorkflowEntrypoint<
                   chunkText,
                   languageCode: prepared.langCode,
                   focusQuery: wf.focusQuery,
+                  imagesOnly: wf.imagesOnly,
                   visionImages,
                 });
                 let resp;
@@ -573,6 +585,8 @@ export class SummarizeWorkflow extends WorkflowEntrypoint<
                   ),
                   promptTokens: resp.promptTokens,
                   completionTokens: resp.completionTokens,
+                  imagesAnalyzed: visionImages.length,
+                  visionFallback: Boolean(resp.visionFallback),
                 };
               }
             )
@@ -598,10 +612,14 @@ export class SummarizeWorkflow extends WorkflowEntrypoint<
 
           let totalPromptTokens = 0;
           let totalCompletionTokens = 0;
+          let totalImagesAnalyzed = 0;
+          let anyVisionFallback = false;
           const segments: unknown[] = [];
           for (const out of mapOutputs) {
             totalPromptTokens += out.promptTokens;
             totalCompletionTokens += out.completionTokens;
+            totalImagesAnalyzed += out.imagesAnalyzed;
+            if (out.visionFallback) anyVisionFallback = true;
             segments.push(JSON.parse(out.segmentJsonStr));
           }
 
@@ -612,6 +630,7 @@ export class SummarizeWorkflow extends WorkflowEntrypoint<
             segmentSummariesJson: JSON.stringify(segments),
             languageCode: prepared.langCode,
             focusQuery: wf.focusQuery,
+            imagesOnly: wf.imagesOnly,
           });
 
           let reduceResp;
@@ -639,6 +658,8 @@ export class SummarizeWorkflow extends WorkflowEntrypoint<
             keptRawMessages: prepared.keptRawMessages,
             totalRawMessages: prepared.rawMessageCount,
             modelUsed: creds.model,
+            imagesAnalyzed: totalImagesAnalyzed,
+            visionFallback: anyVisionFallback,
           });
 
           const cacheKey = makeSummaryCacheKey({

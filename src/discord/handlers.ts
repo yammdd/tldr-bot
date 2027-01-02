@@ -2,6 +2,8 @@ import { loadSettings, type Env, type SummarizeWorkflowParams } from "../env";
 import { getLanguageSpec, t } from "../i18n";
 import { LLMError, UnifiedLLMClient } from "../llm/client";
 import { getPreset } from "../llm/presets";
+import { buildImageOcrMessages } from "../llm/prompts";
+import { parseAndValidateImageOcr } from "../llm/summarizer";
 import {
   checkRoleAboveBot,
   hasChannelHistoryPermission,
@@ -9,6 +11,11 @@ import {
 import { D1KeyVault } from "../security/vault";
 import { D1Store } from "../storage/d1-store";
 import { parseSinceDuration } from "./fetcher";
+import {
+  extractMessageMediaCandidates,
+  fetchVisionImages,
+  type MediaCandidate,
+} from "./media";
 import { DiscordRestClient } from "./rest";
 import {
   CALLBACK_TYPE,
@@ -28,6 +35,7 @@ import {
   type ModelPickerPayload,
 } from "./ui-config";
 import {
+  buildImageOcrEmbed,
   buildSummaryComponents,
   COLOR_AMBER,
   COLOR_INK_SLATE,
@@ -46,6 +54,7 @@ export interface SummarySessionMeta {
   sinceMinutes?: number;
   afterMessageId?: string;
   focusQuery?: string;
+  imagesOnly?: boolean;
   scopeTag: string;
   isPrivate: boolean;
 }
@@ -224,6 +233,7 @@ async function enqueueSummarizeJob(params: {
   sinceMinutes?: number;
   afterMessageId?: string;
   focusQuery?: string;
+  imagesOnly?: boolean;
   scopeTag: string;
   isPrivate: boolean;
   bypassCache: boolean;
@@ -282,6 +292,7 @@ async function enqueueSummarizeJob(params: {
     sinceMinutes: params.sinceMinutes,
     afterMessageId: params.afterMessageId,
     focusQuery: params.focusQuery,
+    imagesOnly: params.imagesOnly,
     scopeTag: params.scopeTag,
     isPrivate: params.isPrivate,
     bypassCache: params.bypassCache,
@@ -562,6 +573,9 @@ async function handleSlashCommand(
     const rawCount = getOptionValue(interaction, "count");
     const rawFocus = String(getOptionValue(interaction, "focus") ?? "").trim();
     const isPrivate = Boolean(getOptionValue(interaction, "private") ?? false);
+    const imagesOnly = Boolean(
+      getOptionValue(interaction, "images_only") ?? false
+    );
 
     let count: number | undefined;
     let sinceMinutes: number | undefined;
@@ -599,6 +613,10 @@ async function handleSlashCommand(
       scopeTag = `count:${parsedCount}`;
     }
 
+    if (imagesOnly) {
+      scopeTag = `${scopeTag}:images`;
+    }
+
     return enqueueSummarizeJob({
       interaction,
       env,
@@ -610,6 +628,7 @@ async function handleSlashCommand(
       count,
       sinceMinutes,
       focusQuery: rawFocus || undefined,
+      imagesOnly: imagesOnly ? true : undefined,
       scopeTag,
       isPrivate,
       bypassCache: false,
@@ -635,6 +654,162 @@ async function handleSlashCommand(
       isPrivate: false,
       bypassCache: false,
     });
+  }
+
+  if (name === "Summarize images") {
+    const channelId = interaction.channel_id;
+    const targetMsgId = interaction.data?.target_id;
+    if (!channelId || !targetMsgId) {
+      return messageResponse({ content: t("guild_only"), ephemeral: true });
+    }
+
+    const status = await vault.getPublicStatus(guildId);
+    if (!status.configured) {
+      return messageResponse({ content: t("not_configured"), ephemeral: true });
+    }
+
+    if (!hasChannelHistoryPermission(interaction.app_permissions)) {
+      return messageResponse({
+        content: t("perm_no_channel_history"),
+        ephemeral: true,
+      });
+    }
+
+    const caller = getCallerIdentity(interaction);
+    const waitSec = await store.checkCooldownRemaining(
+      guildId,
+      caller.id,
+      settings.userCooldownSeconds
+    );
+    if (waitSec > 0) {
+      return messageResponse({
+        content: t("cooldown_wait", { seconds: waitSec }),
+        ephemeral: true,
+      });
+    }
+    await store.touchCooldown(guildId, caller.id);
+
+    const channelName = interaction.channel?.name ?? "channel";
+    ctx.waitUntil(
+      (async () => {
+        const startedAtMs = Date.now();
+        try {
+          const targetMsg =
+            interaction.data?.resolved?.messages?.[targetMsgId] ??
+            (await rest.getChannelMessage(channelId, targetMsgId));
+          const authorName = (
+            targetMsg.author?.global_name ||
+            targetMsg.author?.username ||
+            "Member"
+          ).trim();
+
+          const rawCandidates = extractMessageMediaCandidates(targetMsg);
+          const candidates: MediaCandidate[] = rawCandidates.map((item) => ({
+            refId: 1,
+            authorName,
+            kind: item.kind,
+            label: item.label,
+            proxyUrl: item.proxyUrl,
+          }));
+          if (candidates.length === 0) {
+            await rest.editOriginalInteractionResponse(
+              interaction.application_id,
+              interaction.token,
+              { content: t("ocr_no_images"), allowed_mentions: NO_MENTIONS }
+            );
+            return;
+          }
+
+          const visionImages = await fetchVisionImages(
+            candidates,
+            settings.maxVisionImages
+          );
+          if (visionImages.length === 0) {
+            await rest.editOriginalInteractionResponse(
+              interaction.application_id,
+              interaction.token,
+              { content: t("ocr_no_images"), allowed_mentions: NO_MENTIONS }
+            );
+            return;
+          }
+
+          const [creds, langCode] = await Promise.all([
+            vault.getRuntimeCredentials(guildId),
+            store.getLanguage(guildId, settings.defaultLanguage),
+          ]);
+          if (!creds) {
+            await rest.editOriginalInteractionResponse(
+              interaction.application_id,
+              interaction.token,
+              { content: t("not_configured"), allowed_mentions: NO_MENTIONS }
+            );
+            return;
+          }
+
+          const msgs = buildImageOcrMessages({
+            channelName,
+            authorName,
+            messageText: (targetMsg.content ?? "").trim(),
+            languageCode: langCode,
+            visionImages,
+          });
+          const resp = await llm.completeChat(creds, msgs, {
+            maxTokens: 2048,
+            temperature: 0.2,
+            jsonMode: true,
+          });
+          if (resp.visionFallback) {
+            await rest.editOriginalInteractionResponse(
+              interaction.application_id,
+              interaction.token,
+              {
+                content: t("ocr_vision_unsupported", { model: creds.model }),
+                allowed_mentions: NO_MENTIONS,
+              }
+            );
+            return;
+          }
+
+          const result = parseAndValidateImageOcr(resp.content, {
+            imagesAnalyzed: visionImages.length,
+            visionFallback: false,
+            elapsedSeconds: (Date.now() - startedAtMs) / 1000,
+            modelUsed: creds.model,
+          });
+          const msgChannelId = targetMsg.channel_id || channelId;
+          const messageJumpUrl = `https://discord.com/channels/${guildId}/${msgChannelId}/${targetMsgId}`;
+          const embed = buildImageOcrEmbed({
+            result,
+            channelName,
+            authorName,
+            messageJumpUrl,
+            requesterDisplay: caller.displayName,
+          });
+          await rest.editOriginalInteractionResponse(
+            interaction.application_id,
+            interaction.token,
+            {
+              content: null,
+              embeds: [embed],
+              allowed_mentions: NO_MENTIONS,
+            }
+          );
+        } catch (err) {
+          const content =
+            err instanceof LLMError
+              ? t("summary_failed", { error: formatLlmError(err) })
+              : t("unexpected_command_error");
+          await rest
+            .editOriginalInteractionResponse(
+              interaction.application_id,
+              interaction.token,
+              { content, allowed_mentions: NO_MENTIONS }
+            )
+            .catch(() => {});
+        }
+      })()
+    );
+    return deferResponse(false);
   }
 
   return messageResponse({
@@ -816,6 +991,7 @@ async function handleComponent(
         sinceMinutes: meta.sinceMinutes,
         afterMessageId: meta.afterMessageId,
         focusQuery: meta.focusQuery,
+        imagesOnly: meta.imagesOnly,
         scopeTag: meta.scopeTag,
         isPrivate: meta.isPrivate,
         bypassCache: true,

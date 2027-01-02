@@ -49,10 +49,22 @@ export const APPLICATION_COMMANDS: readonly DiscordCommandDefinition[] = [
           "Optional: set True so only you can see the summary (default: visible to everyone)",
         required: false,
       },
+      {
+        name: "images_only",
+        type: 5, // BOOLEAN
+        description:
+          "Optional: summarize only images and screenshots shared in the selected range",
+        required: false,
+      },
     ],
   },
   {
     name: "TL;DR from here",
+    type: 3, // MESSAGE context menu
+    ...GUILD_ONLY_INTEGRATION,
+  },
+  {
+    name: "Summarize images",
     type: 3, // MESSAGE context menu
     ...GUILD_ONLY_INTEGRATION,
   },

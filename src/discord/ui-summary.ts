@@ -1,5 +1,9 @@
 import { t } from "../i18n";
-import type { SummaryResult } from "../llm/summarizer";
+import type {
+  ImageOcrResult,
+  ImageSummaryItem,
+  SummaryResult,
+} from "../llm/summarizer";
 import type { PreprocessedConversation } from "./preprocessor";
 import type {
   DiscordActionRow,
@@ -129,6 +133,13 @@ function buildHeaderDescription(
       })
     );
   }
+  if (result.visionFallback) {
+    parts.push(
+      t("summary_vision_fallback_note", {
+        model: result.modelUsed,
+      })
+    );
+  }
   if (result.overview) {
     parts.push(`\n${result.overview}`);
   }
@@ -136,6 +147,63 @@ function buildHeaderDescription(
     parts.push(`\n${result.rawFallbackMarkdown.slice(0, 3200)}`);
   }
   return parts.join("\n").slice(0, 3900);
+}
+
+function sanitizeInlineOcrSnippet(raw: string, maxLen = 180): string {
+  const cleaned = raw.replace(/`/g, "'").replace(/\s+/g, " ").trim();
+  if (!cleaned) return "";
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, Math.max(1, maxLen - 3)).trimEnd()}...`;
+}
+
+function formatImageSummaryLine(
+  item: ImageSummaryItem,
+  refToJumpUrl: Readonly<Record<number, string>>,
+  jumpLabel: string
+): string {
+  const jump = item.refId
+    ? renderJumpLinks([item.refId], refToJumpUrl, jumpLabel, 1)
+    : "";
+  const byPart = item.sharedBy ? ` (**${item.sharedBy}**)` : "";
+  const textLabel = t("ocr_text_label");
+  const ocrSnippet = sanitizeInlineOcrSnippet(item.extractedText, 180);
+  const summaryText = item.summary.trim();
+  const hasDetail = Boolean(summaryText || ocrSnippet);
+  const prefix = `- **${item.label || "Image"}**${byPart}${hasDetail ? ": " : ""}`;
+
+  if (!ocrSnippet) {
+    return formatLineWithSuffix(prefix, summaryText, jump);
+  }
+
+  const ocrPart = summaryText
+    ? ` | ${textLabel}: \`${ocrSnippet}\``
+    : `${textLabel}: \`${ocrSnippet}\``;
+  const maxBody = FIELD_LIMIT - prefix.length - jump.length;
+  if (summaryText.length + ocrPart.length <= maxBody) {
+    return formatLineWithSuffix(prefix, `${summaryText}${ocrPart}`, jump);
+  }
+
+  // Fit summary and shortened OCR snippet with balanced backticks before the jump link.
+  const summaryCap = Math.min(
+    summaryText.length,
+    Math.max(80, Math.floor(maxBody * 0.6))
+  );
+  const clippedSummary =
+    summaryText.length > summaryCap
+      ? `${summaryText.slice(0, Math.max(1, summaryCap - 3)).trimEnd()}...`
+      : summaryText;
+  const wrapperOverhead =
+    (clippedSummary ? ` | ${textLabel}: \`` : `${textLabel}: \``).length + 1;
+  const ocrBudget = maxBody - clippedSummary.length - wrapperOverhead;
+  if (ocrBudget >= 24) {
+    const shortOcr = sanitizeInlineOcrSnippet(item.extractedText, ocrBudget);
+    const body = clippedSummary
+      ? `${clippedSummary} | ${textLabel}: \`${shortOcr}\``
+      : `${textLabel}: \`${shortOcr}\``;
+    return formatLineWithSuffix(prefix, body, jump);
+  }
+
+  return formatLineWithSuffix(prefix, summaryText || ocrSnippet, jump);
 }
 
 function collectSections(
@@ -190,6 +258,15 @@ function collectSections(
       return formatLineWithSuffix("- ", `${hl.label}${byPart}`, jump);
     })
   );
+
+  if ((result.imageSummaries?.length ?? 0) > 0) {
+    addSection(
+      t("summary_images_header"),
+      (result.imageSummaries ?? []).map((item) =>
+        formatImageSummaryLine(item, conv.refToJumpUrl, jumpLabel)
+      )
+    );
+  }
 
   // Privacy invariant: personal mention radar is strictly isolated to private:True views.
   if (!publicShare && conv.requesterMentions.length > 0) {
@@ -336,4 +413,129 @@ export function buildSummaryComponents(
     custom_id: `sum:regen:${sessionId}`,
   });
   return [{ type: 1, components: buttons }];
+}
+
+export interface BuildImageOcrEmbedOptions {
+  result: ImageOcrResult;
+  channelName: string;
+  authorName: string;
+  messageJumpUrl: string;
+  requesterDisplay: string;
+}
+
+function formatOcrFieldValue(
+  summary: string,
+  extractedText: string,
+  maxLen = FIELD_LIMIT
+): string {
+  const safeMax = Math.max(40, Math.min(maxLen, 1024));
+  const cleanSummary = summary.trim();
+  const cleanText = extractedText.replace(/```/g, "'''").trim();
+
+  if (!cleanText) {
+    if (!cleanSummary) return "No details extracted.";
+    return cleanSummary.length <= safeMax
+      ? cleanSummary
+      : `${cleanSummary.slice(0, safeMax - 3).trimEnd()}...`;
+  }
+
+  const textHeader = `**${t("ocr_text_label")}:**\n\`\`\`\n`;
+  const textFooter = "\n```";
+  const prefix = cleanSummary ? "\n\n" : "";
+  const fullBlock = `${cleanSummary}${prefix}${textHeader}${cleanText}${textFooter}`;
+  if (fullBlock.length <= safeMax) {
+    return fullBlock;
+  }
+
+  const summaryBudget = cleanSummary
+    ? Math.min(cleanSummary.length, Math.max(80, Math.floor(safeMax * 0.4)))
+    : 0;
+  const clippedSummary =
+    cleanSummary.length > summaryBudget
+      ? `${cleanSummary.slice(0, Math.max(1, summaryBudget - 3)).trimEnd()}...`
+      : cleanSummary;
+  const joiner = clippedSummary ? "\n\n" : "";
+  const ocrBudget =
+    safeMax -
+    clippedSummary.length -
+    joiner.length -
+    textHeader.length -
+    textFooter.length;
+
+  if (ocrBudget >= 20) {
+    const clippedText =
+      cleanText.length > ocrBudget
+        ? `${cleanText.slice(0, Math.max(1, ocrBudget - 3)).trimEnd()}...`
+        : cleanText;
+    return `${clippedSummary}${joiner}${textHeader}${clippedText}${textFooter}`;
+  }
+
+  const fallback = clippedSummary || cleanText;
+  return fallback.length <= safeMax
+    ? fallback
+    : `${fallback.slice(0, safeMax - 3).trimEnd()}...`;
+}
+
+export function buildImageOcrEmbed(
+  options: BuildImageOcrEmbedOptions
+): DiscordEmbed {
+  const title = t("ocr_title", { channel: options.channelName }).slice(0, 250);
+  const footerText = t("ocr_footer", {
+    requester: options.requesterDisplay || "Member",
+    images: options.result.imagesAnalyzed,
+    elapsed: options.result.elapsedSeconds,
+    model: options.result.modelUsed,
+  }).slice(0, 2048);
+
+  const authorDisplay = options.authorName.trim() || "Member";
+  const jumpPart = options.messageJumpUrl
+    ? ` ([${t("summary_jump_link")}](${options.messageJumpUrl}))`
+    : "";
+
+  const descParts: string[] = [`**${authorDisplay}**${jumpPart}`];
+  if (options.result.overview) {
+    descParts.push(options.result.overview);
+  }
+  if (options.result.rawFallbackMarkdown) {
+    descParts.push(options.result.rawFallbackMarkdown.slice(0, 3200));
+  }
+  const description = descParts.join("\n\n").slice(0, 3600);
+
+  const fields: DiscordEmbedField[] = [];
+  let currentSize = title.length + description.length + footerText.length;
+  const totalImages = options.result.images.length;
+
+  for (let idx = 0; idx < totalImages; idx += 1) {
+    if (fields.length >= 25) break;
+    const img = options.result.images[idx];
+    if (!img) continue;
+
+    const baseLabel = img.label.trim() || `Image ${idx + 1}`;
+    const fieldName = (
+      totalImages > 1 ? `${idx + 1}. ${baseLabel}` : baseLabel
+    ).slice(0, 256);
+
+    const remaining = EMBED_TOTAL_LIMIT - currentSize - fieldName.length;
+    if (remaining < 60) break;
+
+    const fieldValue = formatOcrFieldValue(
+      img.summary,
+      img.extractedText,
+      Math.min(FIELD_LIMIT, remaining)
+    );
+    fields.push({
+      name: fieldName,
+      value: fieldValue.slice(0, 1024),
+      inline: false,
+    });
+    currentSize += fieldName.length + fieldValue.length;
+  }
+
+  return {
+    title,
+    description,
+    color: COLOR_INK_SLATE,
+    fields,
+    footer: { text: footerText },
+  };
 }
